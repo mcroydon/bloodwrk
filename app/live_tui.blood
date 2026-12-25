@@ -1,0 +1,370 @@
+/// Interactive `pkg/tui` live load-testing dashboard for `bloodwrk` (inspired by `oha`).
+namespace bloodwrk
+
+priv const KEY_Q: u32 = 113u32
+priv const KEY_UPPER_Q: u32 = 81u32
+priv const KEY_C: u32 = 99u32
+priv const MAX_HISTORY: u64 = 48u64
+
+@derive(Eq, Show, Copy)
+pub enum UiMsg {
+    None
+}
+
+/// Live UI state updated every ~100 ms from lock-free worker `LiveCounters`.
+pub struct LiveUiState {
+    pub target_label: str
+    pub conns: u32
+    pub workers: u32
+    pub pipeline: u32
+    pub duration_ms: u64
+    pub max_requests: u64
+    pub elapsed_ms: u64
+    pub completed: u64
+    pub errors: u64
+    pub status_2xx: u64
+    pub status_3xx: u64
+    pub status_4xx: u64
+    pub status_5xx: u64
+    pub active_conns: u64
+    pub bytes_read: u64
+    pub inst_rps: u64
+    pub avg_lat_us: u64
+    pub read_bps: f64
+    pub rps_history: Vec<u64>
+    pub lat_history: Vec<u64>
+    pub prev_completed: u64
+    pub prev_bytes_read: u64
+    pub prev_lat_sum: u64
+    pub prev_lat_cnt: u64
+    pub prev_ms: u64
+}
+
+pub fn LiveUiState.new(target_label: str, conns: u32, workers: u32, pipeline: u32, duration_ms: u64, max_requests: u64) -> LiveUiState {
+    LiveUiState {
+        target_label: target_label.clone(),
+        conns,
+        workers,
+        pipeline,
+        duration_ms,
+        max_requests,
+        elapsed_ms: 0u64,
+        completed: 0u64,
+        errors: 0u64,
+        status_2xx: 0u64,
+        status_3xx: 0u64,
+        status_4xx: 0u64,
+        status_5xx: 0u64,
+        active_conns: 0u64,
+        bytes_read: 0u64,
+        inst_rps: 0u64,
+        avg_lat_us: 0u64,
+        read_bps: 0.0,
+        rps_history: Vec.with_capacity(MAX_HISTORY),
+        lat_history: Vec.with_capacity(MAX_HISTORY),
+        prev_completed: 0u64,
+        prev_bytes_read: 0u64,
+        prev_lat_sum: 0u64,
+        prev_lat_cnt: 0u64,
+        prev_ms: 0u64,
+    }
+}
+
+priv fn push_capped(mut hist: Vec<u64>, val: u64) {
+    if hist.len() >= MAX_HISTORY {
+        let trimmed: Vec<u64> = Vec.with_capacity(MAX_HISTORY)
+        for i in 1u64..hist.len() {
+            trimmed.push(hist[i])
+        }
+        hist = move trimmed
+    }
+    hist.push(val)
+}
+
+/// Samples lock-free `LiveCounters` into `st` and appends RPS/latency history points.
+pub fn LiveUiState.sample(mut st: LiveUiState, live: loadgen.LiveCounters, elapsed_ms: u64) {
+    let comp = live.completed.load(.Relaxed)
+    let br = live.bytes_read.load(.Relaxed)
+    let lsum = live.lat_sum_us.load(.Relaxed)
+    let lcnt = live.lat_count.load(.Relaxed)
+
+    st.elapsed_ms = elapsed_ms
+    st.completed = comp
+    st.bytes_read = br
+    st.errors = live.err_total.load(.Relaxed)
+    st.status_2xx = live.status_2xx.load(.Relaxed)
+    st.status_3xx = live.status_3xx.load(.Relaxed)
+    st.status_4xx = live.status_4xx.load(.Relaxed)
+    st.status_5xx = live.status_5xx.load(.Relaxed)
+    st.active_conns = live.active_conns.load(.Relaxed)
+
+    let dt = if elapsed_ms > st.prev_ms { elapsed_ms - st.prev_ms } else { 0u64 }
+    if dt >= 50u64 {
+        let d_comp = if comp >= st.prev_completed { comp - st.prev_completed } else { 0u64 }
+        let d_br = if br >= st.prev_bytes_read { br - st.prev_bytes_read } else { 0u64 }
+        let d_lsum = if lsum >= st.prev_lat_sum { lsum - st.prev_lat_sum } else { 0u64 }
+        let d_lcnt = if lcnt >= st.prev_lat_cnt { lcnt - st.prev_lat_cnt } else { 0u64 }
+
+        let rps = (d_comp * 1000u64) / dt
+        let avg_us = if d_lcnt > 0u64 { d_lsum / d_lcnt } else { st.avg_lat_us }
+        st.inst_rps = rps
+        st.avg_lat_us = avg_us
+        st.read_bps = (d_br.to_f64() * 1000.0) / dt.to_f64()
+
+        push_capped(mut st.rps_history, rps)
+        push_capped(mut st.lat_history, avg_us)
+
+        st.prev_completed = comp
+        st.prev_bytes_read = br
+        st.prev_lat_sum = lsum
+        st.prev_lat_cnt = lcnt
+        st.prev_ms = elapsed_ms
+    }
+}
+
+priv fn draw_kpi(mut v: tui.View<UiMsg>, label: str, val: str, fg: tui.Color) {
+    let th = v.theme()
+    v.col(tui.Box { width: .Fill }) { mut v =>
+        v.text(label, tui.TextOptions { foreground: th.quiet.foreground })
+        v.text(val, tui.TextOptions { foreground: fg, bold: true })
+    }
+}
+
+/// Renders the live `pkg/tui` load-testing dashboard.
+pub fn draw_live_ui(st: LiveUiState, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let pct: u64 = if st.max_requests > 0u64 {
+        let p = (st.completed * 100u64) / st.max_requests
+        if p > 100u64 { 100u64 } else { p }
+    } else if st.duration_ms > 0u64 {
+        let p = (st.elapsed_ms * 100u64) / st.duration_ms
+        if p > 100u64 { 100u64 } else { p }
+    } else {
+        0u64
+    }
+    let bar = stats.render_bar(pct, 100u64, 40u64)
+    let rps_spark = stats.render_sparkline(st.rps_history, 36u64)
+    let lat_spark = stats.render_sparkline(st.lat_history, 36u64)
+
+    v.col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        padding: tui.Insets.xy(1u8, 0u8),
+        gap: 1u8,
+    }) { mut v =>
+        // Header bar
+        v.row(tui.Box {
+            width: .Fill,
+            border: .Single,
+            padding: tui.Insets.xy(1u8, 0u8),
+        }) { mut v =>
+            v.row(tui.Box { gap: 2u8, width: .Fill }) { mut v =>
+                v.text("bloodwrk 0.1.0", tui.TextOptions { foreground: th.title.foreground, bold: true })
+                v.text_untrusted(st.target_label, tui.TextOptions { foreground: th.accent.foreground })
+            }
+            v.text("c=${st.conns} t=${st.workers} pipe=${st.pipeline}", tui.TextOptions { foreground: th.quiet.foreground })
+        }
+
+        // Progress panel
+        v.col(tui.Box {
+            width: .Fill,
+            border: .Single,
+            padding: tui.Insets.xy(1u8, 0u8),
+        }) { mut v =>
+            let prog_lbl = if st.max_requests > 0u64 {
+                "PROGRESS  ${pct}%  (${st.completed}/${st.max_requests} reqs | ${stats.format_us(st.elapsed_ms * 1000u64)})"
+            } else {
+                "PROGRESS  ${pct}%  (${stats.format_us(st.elapsed_ms * 1000u64)} / ${stats.format_us(st.duration_ms * 1000u64)})"
+            }
+            v.text(prog_lbl, tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("[$bar]", tui.TextOptions { foreground: th.ok.foreground, bold: true })
+        }
+
+        // KPI metrics grid
+        v.col(tui.Box {
+            width: .Fill,
+            border: .Single,
+            padding: tui.Insets.xy(1u8, 0u8),
+            gap: 1u8,
+        }) { mut v =>
+            v.row(tui.Box { width: .Fill, gap: 2u8 }) { mut v =>
+                draw_kpi(mut v, "LIVE RPS", "${st.inst_rps}", th.accent.foreground)
+                draw_kpi(mut v, "COMPLETED", "${st.completed}", th.ok.foreground)
+                draw_kpi(mut v, "MEAN LATENCY", stats.format_us(st.avg_lat_us), th.title.foreground)
+                draw_kpi(mut v, "THROUGHPUT", stats.format_bytes_rate(st.read_bps), th.accent.foreground)
+            }
+            v.row(tui.Box { width: .Fill, gap: 2u8 }) { mut v =>
+                draw_kpi(mut v, "2xx OK", "${st.status_2xx}", th.ok.foreground)
+                draw_kpi(mut v, "3xx / 4xx", "${st.status_3xx} / ${st.status_4xx}", th.title.foreground)
+                draw_kpi(mut v, "5xx / ERR", "${st.status_5xx} / ${st.errors}", if st.errors > 0u64 || st.status_5xx > 0u64 { th.danger.foreground } else { th.quiet.foreground })
+                draw_kpi(mut v, "ACTIVE CONNS", "${st.active_conns}", th.quiet.foreground)
+            }
+        }
+
+        // Live trends panel
+        v.col(tui.Box {
+            width: .Fill,
+            border: .Single,
+            padding: tui.Insets.xy(1u8, 0u8),
+        }) { mut v =>
+            v.text("RPS TREND  $rps_spark", tui.TextOptions { foreground: th.accent.foreground })
+            v.text("LAT TREND  $lat_spark", tui.TextOptions { foreground: th.ok.foreground })
+        }
+
+        // Footer
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            v.text("Keys: [q] / [Ctrl-C] stop early & print full HDR report", tui.TextOptions { foreground: th.quiet.foreground })
+        }
+    }
+}
+
+/// Runs `plan` with an interactive `pkg/tui` live dashboard, returning the final `RunSummary`.
+/// Falls back cleanly to headless mode if stdout/stdin is not a TTY.
+pub fn execute_with_tui(
+    plan: loadgen.RunPlan,
+    target_label: str,
+    stop_flag: std.sync.Atomic<bool>,
+    live: loadgen.LiveCounters,
+    signals: std.sys.SignalWatcher,
+) -> loadgen.RunSummary needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} fails { std.sys.IoError } {
+    let finished = std.sync.Atomic.new(false)
+    let run_cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: false,
+        kitty: true,
+        probes: true,
+        tick_ms: 100u64,
+        title: "bloodwrk",
+    }
+    let host = tui.open_host(run_cfg)
+    if !host.is_tty() {
+        let _ = host.close()
+        return execute_headless(plan, stop_flag, live, signals)?
+    }
+    defer { let _ = host.close() }
+
+    let wch = terminal.WakeChannel.open()
+    defer { wch.close() }
+    if !wch.is_open() {
+        return execute_headless(plan, stop_flag, live, signals)?
+    }
+
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<UiMsg>(80u16, 24u16, ui.tokens.Theme.Dark, caps, run_cfg)
+    rt.note_host_size(host.size())
+
+    let st = LiveUiState.new(target_label, plan.connections, plan.workers, plan.pipeline, plan.duration_ms, plan.max_requests)
+    let start_ns = std.sys.Clock.now()
+    let next_draw_ns = start_ns
+    let scratch: [u8; 1024] = [0u8; 1024]
+    let events: Vec<terminal.Event> = []
+
+    let _ = rt.render(start_ns) { mut v => draw_live_ui(st, mut v) }
+    let _ = rt.flush(mut host)
+
+    scope {
+        let run_task = fork {
+            loadgen.execute_run(plan, stop_flag, live, finished)?
+        }
+        while !finished.load(.Acquire) {
+            let now_ns = std.sys.Clock.now()
+            let sig = std.sys.Signals.try_recv(signals) ?? .None
+            if sig is .Some(.Int) || sig is .Some(.Term) {
+                stop_flag.store(true, .Release)
+            }
+            let wait_until = now_ns + 50_000_000u64
+            let n = rt.poll_host(mut host, wch, wait_until, mut scratch)
+            if n > 0i32 {
+                let ev_now = std.sys.Clock.now()
+                events.clear()
+                rt.step_host_bytes(scratch[0..n.to_u64()], host.last_read_was_report(), ev_now, mut events)
+                for i in 0u64..events.len() {
+                    match events[i] {
+                        .Resize { cols, rows, .. } => rt.resize(cols.to_u16(), rows.to_u16())
+                        .Key { code, mods, kind, .. } => {
+                            if kind != terminal.KEY_RELEASE {
+                                let is_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+                                if code == KEY_Q || code == KEY_UPPER_Q || code == terminal.KEY_ESCAPE || (is_ctrl && code == KEY_C) {
+                                    stop_flag.store(true, .Release)
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            let after_ns = std.sys.Clock.now()
+            if after_ns >= next_draw_ns {
+                next_draw_ns = after_ns + 100_000_000u64
+                let el_ms = if after_ns >= start_ns { (after_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+                st.sample(live, el_ms)
+                rt.note_host_size(host.size())
+                let _ = rt.render(after_ns) { mut v => draw_live_ui(st, mut v) }
+                let _ = rt.flush(mut host)
+            }
+        }
+        std.tasks.Task.join(move run_task)?
+    }
+}
+
+/// Runs `plan` headlessly while watching `SIGINT`/`SIGTERM` on the coordinator thread.
+pub fn execute_headless(
+    plan: loadgen.RunPlan,
+    stop_flag: std.sync.Atomic<bool>,
+    live: loadgen.LiveCounters,
+    signals: std.sys.SignalWatcher,
+) -> loadgen.RunSummary needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let finished = std.sync.Atomic.new(false)
+    scope {
+        let run_task = fork {
+            loadgen.execute_run(plan, stop_flag, live, finished)?
+        }
+        while !finished.load(.Acquire) {
+            let sig = std.sys.Signals.wait(signals, .Some(50_000_000u64)) ?? .None
+            if sig is .Some(.Int) || sig is .Some(.Term) {
+                stop_flag.store(true, .Release)
+                break
+            }
+        }
+        std.tasks.Task.join(move run_task)?
+    }
+}
+
+test "pkg/tui TestApp renders bloodwrk live dashboard cleanly" {
+    let st = LiveUiState.new("http://127.0.0.1:8080/ok", 32u32, 4u32, 1u32, 10_000u64, 0u64)
+    let live = loadgen.LiveCounters.new()
+    let _ = live.completed.fetch_add(120_000u64, .Relaxed)
+    let _ = live.status_2xx.fetch_add(120_000u64, .Relaxed)
+    let _ = live.bytes_read.fetch_add(15_000_000u64, .Relaxed)
+    let _ = live.lat_sum_us.fetch_add(30_000_000u64, .Relaxed)
+    let _ = live.lat_count.fetch_add(120_000u64, .Relaxed)
+    let _ = live.active_conns.fetch_add(32u64, .Relaxed)
+    st.sample(live, 1000u64)
+
+    let app = tui.TestApp.new<UiMsg>(100u16, 24u16)
+    let _ = app.draw { mut v => draw_live_ui(st, mut v) }
+    assert app.contains("bloodwrk 0.1.0")
+    assert app.contains("http://127.0.0.1:8080/ok")
+    assert app.contains("120000")
+    assert app.contains("RPS TREND")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+}

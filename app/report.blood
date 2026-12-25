@@ -1,0 +1,225 @@
+/// Text (`oha`-style), JSON, and CSV report formatters for `bloodwrk`.
+namespace bloodwrk
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    for _ in s.len()..width {
+        out.push_byte(' ')
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _ in s.len()..width {
+        out.push_byte(' ')
+    }
+    out.push_str(s)
+    out.to_str() ?? s.clone()
+}
+
+/// Formats the full `oha`-style human-readable benchmark report (summary, percentiles,
+/// Unicode latency histogram bars, and status/error breakdown).
+pub fn format_text_report(target_label: str, conns: u32, workers: u32, pipeline: u32, s: loadgen.RunSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let elapsed_s = s.elapsed_ns.to_f64() / 1_000_000_000.0
+    let total_err = s.total_errors()
+    let total_attempts = s.completed + total_err
+    let ok_pct = if total_attempts == 0u64 {
+        0.0
+    } else {
+        (s.completed.to_f64() * 100.0) / total_attempts.to_f64()
+    }
+
+    out.push_str("Summary (")
+    out.push_str(target_label)
+    out.push_str(" | c=")
+    out.push_u64(conns.to_u64())
+    out.push_str(" t=")
+    out.push_u64(workers.to_u64())
+    if pipeline > 1u32 {
+        out.push_str(" pipeline=")
+        out.push_u64(pipeline.to_u64())
+    }
+    out.push_str("):\n")
+    out.push_str("  Success rate:  ")
+    out.push_str(stats.format_f64_2(ok_pct))
+    out.push_str("% (")
+    out.push_u64(s.completed)
+    out.push_str(" ok, ")
+    out.push_u64(total_err)
+    out.push_str(" err)\n")
+    out.push_str("  Total time:    ")
+    out.push_str(stats.format_f64_2(elapsed_s))
+    out.push_str(" s\n")
+    out.push_str("  Requests/sec:  ")
+    out.push_str(stats.format_f64_2(s.rps()))
+    out.push_str("\n")
+    out.push_str("  Throughput:    ")
+    out.push_str(stats.format_bytes_rate(s.read_bytes_per_sec()))
+    out.push_str(" read (")
+    out.push_u64(s.connects)
+    out.push_str(" connects)\n")
+    out.push_str("  Fastest:       ")
+    out.push_str(stats.format_us(s.hist.min_val))
+    out.push_str("\n")
+    out.push_str("  Average:       ")
+    out.push_str(stats.format_us(s.hist.mean_us().to_u64()))
+    out.push_str(" (stddev ")
+    out.push_str(stats.format_us(s.hist.stddev_us().to_u64()))
+    out.push_str(")\n")
+    out.push_str("  Slowest:       ")
+    out.push_str(stats.format_us(s.hist.max_val))
+    out.push_str("\n\n")
+
+    out.push_str("Latency distribution:\n")
+    let pcts: [u64; 8] = [1000u64, 2500u64, 5000u64, 7500u64, 9000u64, 9500u64, 9900u64, 9990u64]
+    let labels: [str; 8] = ["10%", "25%", "50%", "75%", "90%", "95%", "99%", "99.9%"]
+    for i in 0u64..8u64 {
+        let pv = s.hist.percentile_us(pcts[i])
+        out.push_str("  ")
+        out.push_str(pad_right(labels[i], 6u64))
+        out.push_str(" in ")
+        out.push_str(stats.format_us(pv))
+        out.push_str("\n")
+    }
+    out.push_str("\n")
+
+    let bins = stats.build_display_bins(s.hist, 10u64)
+    if !bins.is_empty() {
+        let max_c: u64 = 1u64
+        for i in 0u64..bins.len() {
+            if bins[i].count > max_c {
+                max_c = bins[i].count
+            }
+        }
+        out.push_str("Response time histogram:\n")
+        for i in 0u64..bins.len() {
+            let b = bins[i]
+            let lbl = pad_left(stats.format_us(b.upper_us), 10u64)
+            let cnt = pad_left("${b.count}", 9u64)
+            let bar = stats.render_bar(b.count, max_c, 32u64)
+            out.push_str("  ")
+            out.push_str(lbl)
+            out.push_str(" [")
+            out.push_str(cnt)
+            out.push_str("] |")
+            out.push_str(bar)
+            out.push_str("\n")
+        }
+        out.push_str("\n")
+    }
+
+    out.push_str("Status code distribution:\n")
+    if s.status_2xx > 0u64 { out.push_str("  [2xx]  ${s.status_2xx} responses\n") }
+    if s.status_3xx > 0u64 { out.push_str("  [3xx]  ${s.status_3xx} responses\n") }
+    if s.status_4xx > 0u64 { out.push_str("  [4xx]  ${s.status_4xx} responses\n") }
+    if s.status_5xx > 0u64 { out.push_str("  [5xx]  ${s.status_5xx} responses\n") }
+    if s.status_other > 0u64 { out.push_str("  [oth]  ${s.status_other} responses\n") }
+
+    if total_err > 0u64 {
+        out.push_str("\nError distribution:\n")
+        if s.err_connect > 0u64 { out.push_str("  connect_error: ${s.err_connect}\n") }
+        if s.err_timeout > 0u64 { out.push_str("  timeout:       ${s.err_timeout}\n") }
+        if s.err_reset > 0u64 { out.push_str("  conn_reset:    ${s.err_reset}\n") }
+        if s.err_http > 0u64 { out.push_str("  bad_http:      ${s.err_http}\n") }
+    }
+
+    out.to_str() ?? ""
+}
+
+/// Formats a machine-readable JSON benchmark report (`--output json`).
+pub fn format_json_report(target_label: str, conns: u32, workers: u32, pipeline: u32, s: loadgen.RunSummary) -> str {
+    let elapsed_s = s.elapsed_ns.to_f64() / 1_000_000_000.0
+    let esc_target = target_label.replace("\\", "\\\\").replace("\"", "\\\"")
+    let p50 = s.hist.percentile_us(5000u64)
+    let p75 = s.hist.percentile_us(7500u64)
+    let p90 = s.hist.percentile_us(9000u64)
+    let p95 = s.hist.percentile_us(9500u64)
+    let p99 = s.hist.percentile_us(9900u64)
+    let p999 = s.hist.percentile_us(9990u64)
+    let p9999 = s.hist.percentile_us(9999u64)
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"version\":\"0.1.0\",\"target\":\"")
+    out.push_str(esc_target)
+    out.push_str("\",\"connections\":")
+    out.push_u64(conns.to_u64())
+    out.push_str(",\"workers\":")
+    out.push_u64(workers.to_u64())
+    out.push_str(",\"pipeline\":")
+    out.push_u64(pipeline.to_u64())
+    out.push_str(",\"elapsed_sec\":")
+    out.push_str(stats.format_f64_2(elapsed_s))
+    out.push_str(",\"completed\":")
+    out.push_u64(s.completed)
+    out.push_str(",\"errors\":")
+    out.push_u64(s.total_errors())
+    out.push_str(",\"rps\":")
+    out.push_str(stats.format_f64_2(s.rps()))
+    out.push_str(",\"bytes_read\":")
+    out.push_u64(s.bytes_read)
+    out.push_str(",\"bytes_written\":")
+    out.push_u64(s.bytes_written)
+    out.push_str(",\"connects\":")
+    out.push_u64(s.connects)
+    out.push_str(",\"latency_us\":{\"min\":")
+    out.push_u64(s.hist.min_val)
+    out.push_str(",\"mean\":")
+    out.push_str(stats.format_f64_2(s.hist.mean_us()))
+    out.push_str(",\"stddev\":")
+    out.push_str(stats.format_f64_2(s.hist.stddev_us()))
+    out.push_str(",\"p50\":")
+    out.push_u64(p50)
+    out.push_str(",\"p75\":")
+    out.push_u64(p75)
+    out.push_str(",\"p90\":")
+    out.push_u64(p90)
+    out.push_str(",\"p95\":")
+    out.push_u64(p95)
+    out.push_str(",\"p99\":")
+    out.push_u64(p99)
+    out.push_str(",\"p999\":")
+    out.push_u64(p999)
+    out.push_str(",\"p9999\":")
+    out.push_u64(p9999)
+    out.push_str(",\"max\":")
+    out.push_u64(s.hist.max_val)
+    out.push_str("},\"status\":{\"2xx\":")
+    out.push_u64(s.status_2xx)
+    out.push_str(",\"3xx\":")
+    out.push_u64(s.status_3xx)
+    out.push_str(",\"4xx\":")
+    out.push_u64(s.status_4xx)
+    out.push_str(",\"5xx\":")
+    out.push_u64(s.status_5xx)
+    out.push_str(",\"other\":")
+    out.push_u64(s.status_other)
+    out.push_str("},\"error_detail\":{\"connect\":")
+    out.push_u64(s.err_connect)
+    out.push_str(",\"timeout\":")
+    out.push_u64(s.err_timeout)
+    out.push_str(",\"reset\":")
+    out.push_u64(s.err_reset)
+    out.push_str(",\"http\":")
+    out.push_u64(s.err_http)
+    out.push_str("}}\n")
+    out.to_str() ?? "{}\n"
+}
+
+/// Formats a compact single-row CSV benchmark report with header (`--output csv`).
+pub fn format_csv_report(s: loadgen.RunSummary) -> str {
+    let p50 = s.hist.percentile_us(5000u64)
+    let p95 = s.hist.percentile_us(9500u64)
+    let p99 = s.hist.percentile_us(9900u64)
+    let p999 = s.hist.percentile_us(9990u64)
+    let hdr = "completed,errors,rps,bytes_read,min_us,mean_us,p50_us,p95_us,p99_us,p999_us,max_us,status_2xx,status_3xx,status_4xx,status_5xx\n"
+    "${hdr}${s.completed},${s.total_errors()},${stats.format_f64_2(s.rps())},${s.bytes_read},${s.hist.min_val},${stats.format_f64_2(s.hist.mean_us())},${p50},${p95},${p99},${p999},${s.hist.max_val},${s.status_2xx},${s.status_3xx},${s.status_4xx},${s.status_5xx}\n"
+}

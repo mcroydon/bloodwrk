@@ -1,0 +1,348 @@
+/// `bloodwrk` — Pure-Blood HTTP/1.1 load generator & benchmarking CLI (inspired by `oha` and `wrk`).
+///
+/// Zero crypto dependencies, zero `unsafe`, fixed-memory HDR histograms, multi-worker `std.sys.Poll`
+/// reactor, HTTP/1.1 pipelining, Unix domain sockets, live `pkg/tui` dashboard, and JSON/CSV CI gates.
+namespace bloodwrk
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Eq, Show, Copy)
+pub enum OutputFormat {
+    Text
+    Json
+    Csv
+}
+
+pub struct CliOpts {
+    pub url: str = ""
+    pub unix_socket: str = ""
+    pub method: str = "GET"
+    pub headers: Vec<h1client.HeaderKV> = []
+    pub body_str: str = ""
+    pub body_file: str = ""
+    pub connections: u32 = 32u32
+    pub workers: u32 = 4u32
+    pub duration_ms: u64 = 10_000u64
+    pub duration_set: bool = false
+    pub max_requests: u64 = 0u64
+    pub warmup_ms: u64 = 0u64
+    pub timeout_ms: u64 = 5_000u64
+    pub pipeline: u32 = 1u32
+    pub keep_alive: bool = true
+    pub no_tui: bool = false
+    pub output: OutputFormat = .Text
+    pub thresholds: scenario.CiThresholds = scenario.CiThresholds {}
+    pub show_help: bool = false
+    pub show_version: bool = false
+}
+
+priv fn usage_text() -> str {
+    "bloodwrk ${VERSION} — Pure-Blood HTTP/1.1 load generator (zero crypto, zero unsafe)\n\nUSAGE:\n  bloodwrk [OPTIONS] <URL>\n\nOPTIONS:\n  -c, --connections <N>      Concurrent connections (default: 32)\n  -t, --workers <N>          Evented Poll worker threads (default: 4)\n  -d, --duration <DUR>       Test duration, e.g. 500ms, 10s, 2m (default: 10s)\n  -n, --requests <N>         Fixed total request count (overrides default duration)\n  -m, --method <METHOD>      HTTP method (default: GET)\n  -H, --header <K: V>        Add custom HTTP header (repeatable)\n  -b, --body <DATA>          Inline request body string\n  -D, --body-file <PATH>     Read request body bytes from file\n      --warmup <DUR>         Warmup duration excluded from stats (default: 0s)\n      --timeout <DUR>        Per-request timeout (default: 5s)\n      --pipeline <K>         HTTP/1.1 pipelined requests per write (default: 1)\n      --unix-socket <PATH>   Connect via Unix domain socket instead of TCP\n      --no-keepalive         Send Connection: close on every request\n      --no-tui               Disable interactive live TUI (plain summary only)\n  -o, --output <FMT>         Output format: text, json, or csv (default: text)\n      --max-p99-ms <MS>      CI gate: fail (exit 2) if P99 latency exceeds MS\n      --min-rps <RPS>        CI gate: fail (exit 2) if throughput is below RPS\n      --max-error-rate <PCT> CI gate: fail (exit 2) if error % exceeds PCT\n  -V, --version              Print version and exit\n  -h, --help                 Print this help message\n"
+}
+
+/// Parses `oha`/`wrk`-compatible CLI arguments into `CliOpts`.
+pub fn parse_cli_args(args: Vec<str>) -> CliOpts fails { scenario.ConfigError } {
+    let o = CliOpts {}
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            o.show_help = true
+            return o
+        } else if a == "-V" || a == "--version" {
+            o.show_version = true
+            return o
+        } else if a == "--no-keepalive" {
+            o.keep_alive = false
+            i = i + 1u64
+        } else if a == "--no-tui" {
+            o.no_tui = true
+            i = i + 1u64
+        } else if a == "-c" || a == "--connections" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            let v: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match v {
+                .Some(x) if x >= 1u64 && x <= 100_000u64 => o.connections = x.to_u32()
+                _ => fail scenario.ConfigError { message: "invalid connections: ${args[i + 1u64]}" }
+            }
+            i = i + 2u64
+        } else if a == "-t" || a == "--workers" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            let v: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match v {
+                .Some(x) if x >= 1u64 && x <= 128u64 => o.workers = x.to_u32()
+                _ => fail scenario.ConfigError { message: "invalid workers (1..128): ${args[i + 1u64]}" }
+            }
+            i = i + 2u64
+        } else if a == "-d" || a == "--duration" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            o.duration_ms = scenario.parse_duration_ms(args[i + 1u64])?
+            o.duration_set = true
+            i = i + 2u64
+        } else if a == "-n" || a == "--requests" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            let v: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match v {
+                .Some(x) if x >= 1u64 => o.max_requests = x
+                _ => fail scenario.ConfigError { message: "invalid request count: ${args[i + 1u64]}" }
+            }
+            i = i + 2u64
+        } else if a == "-m" || a == "--method" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            o.method = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "-H" || a == "--header" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            let (hk, hv) = scenario.parse_header_arg(args[i + 1u64])?
+            o.headers.push(h1client.HeaderKV { name: move hk, value: move hv })
+            i = i + 2u64
+        } else if a == "-b" || a == "--body" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            o.body_str = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "-D" || a == "--body-file" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            o.body_file = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--warmup" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            o.warmup_ms = scenario.parse_duration_ms(args[i + 1u64])?
+            i = i + 2u64
+        } else if a == "--timeout" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            o.timeout_ms = scenario.parse_duration_ms(args[i + 1u64])?
+            i = i + 2u64
+        } else if a == "--pipeline" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            let v: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match v {
+                .Some(x) if x >= 1u64 && x <= 128u64 => o.pipeline = x.to_u32()
+                _ => fail scenario.ConfigError { message: "invalid pipeline depth (1..128): ${args[i + 1u64]}" }
+            }
+            i = i + 2u64
+        } else if a == "--unix-socket" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            o.unix_socket = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "-o" || a == "--output" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            let fmt = args[i + 1u64]
+            if fmt == "text" {
+                o.output = .Text
+            } else if fmt == "json" {
+                o.output = .Json
+            } else if fmt == "csv" {
+                o.output = .Csv
+            } else {
+                fail scenario.ConfigError { message: "invalid --output format (expected text, json, csv): $fmt" }
+            }
+            i = i + 2u64
+        } else if a == "--max-p99-ms" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            let v: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            match v {
+                .Some(ms) if ms > 0.0 => o.thresholds.max_p99_us = (ms * 1000.0).to_u64()
+                _ => fail scenario.ConfigError { message: "invalid --max-p99-ms: ${args[i + 1u64]}" }
+            }
+            i = i + 2u64
+        } else if a == "--min-rps" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            let v: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            match v {
+                .Some(r) if r > 0.0 => o.thresholds.min_rps = r
+                _ => fail scenario.ConfigError { message: "invalid --min-rps: ${args[i + 1u64]}" }
+            }
+            i = i + 2u64
+        } else if a == "--max-error-rate" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            let v: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            match v {
+                .Some(p) if p >= 0.0 && p <= 100.0 => o.thresholds.max_error_rate_pct = p
+                _ => fail scenario.ConfigError { message: "invalid --max-error-rate: ${args[i + 1u64]}" }
+            }
+            i = i + 2u64
+        } else if a.starts_with("-") {
+            fail scenario.ConfigError { message: "unknown option: $a (run bloodwrk --help)" }
+        } else {
+            if !o.url.is_empty() {
+                fail scenario.ConfigError { message: "unexpected extra positional argument: $a" }
+            }
+            o.url = a.clone()
+            i = i + 1u64
+        }
+    }
+    if o.max_requests > 0u64 && !o.duration_set {
+        o.duration_ms = 0u64
+    }
+    if o.url.is_empty() {
+        fail scenario.ConfigError { message: "missing target URL (e.g. bloodwrk -c 32 -d 10s http://127.0.0.1:8080/)" }
+    }
+    o
+}
+
+/// Resolves `spec` (or `unix_socket`) once upfront before launching worker threads.
+priv fn resolve_dial_target(spec: scenario.TargetSpec, unix_socket: str) -> loadgen.DialTarget needs { std.sys.Dns } fails { scenario.ConfigError } {
+    if !unix_socket.is_empty() {
+        return .Unix { path: unix_socket.clone() }
+    }
+    if spec.host == "localhost" {
+        return .Tcp { addr: std.sys.SocketAddr.localhost(spec.port) }
+    }
+    let ip_res = try std.sys.IpAddr.parse(spec.host)
+    if ip_res is .Ok(ip) {
+        return .Tcp { addr: std.sys.SocketAddr.from_ip(ip, spec.port) }
+    }
+    let resolved = try std.sys.Dns.resolve(spec.host)
+    match move resolved {
+        .Ok(ips) => {
+            for i in 0u64..ips.len() {
+                let parsed_ip = try std.sys.IpAddr.parse(ips[i])
+                if parsed_ip is .Ok(ip) {
+                    return .Tcp { addr: std.sys.SocketAddr.from_ip(ip, spec.port) }
+                }
+            }
+            fail scenario.ConfigError { message: "DNS returned no usable IP for host: ${spec.host}" }
+        }
+        .Err(_) => fail scenario.ConfigError { message: "failed to resolve host: ${spec.host}" }
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Dns,
+} {
+    try {
+        let opts = parse_cli_args(std.os.args())?
+        if opts.show_help {
+            std.sys.Stdio.write_out(usage_text())?
+            return 0u8
+        }
+        if opts.show_version {
+            std.sys.Stdio.write_out("bloodwrk ${VERSION}\n")?
+            return 0u8
+        }
+
+        let spec = scenario.parse_target_url(opts.url)?
+        let dial_target = resolve_dial_target(spec, opts.unix_socket)?
+        let body_bytes: Vec<u8> = if !opts.body_file.is_empty() {
+            std.sys.Fs.read(opts.body_file)?
+        } else {
+            std.bytes.of_str(opts.body_str)
+        }
+        let wire_req = h1client.build_request_bytes(
+            opts.method,
+            spec.target_path,
+            spec.host_header,
+            opts.headers,
+            body_bytes,
+            opts.keep_alive,
+        )?
+        let is_head = opts.method == "HEAD" || opts.method == "head"
+        let target_label = if opts.unix_socket.is_empty() {
+            opts.url.clone()
+        } else {
+            "unix:${opts.unix_socket} (${spec.target_path})"
+        }
+        let plan = loadgen.RunPlan {
+            target: move dial_target,
+            wire_req: move wire_req,
+            is_head_req: is_head,
+            keep_alive: opts.keep_alive,
+            pipeline: opts.pipeline,
+            connections: opts.connections,
+            workers: opts.workers,
+            duration_ms: opts.duration_ms,
+            max_requests: opts.max_requests,
+            warmup_ms: opts.warmup_ms,
+            timeout_ms: opts.timeout_ms,
+        }
+
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let stop_flag = std.sync.Atomic.new(false)
+        let live = loadgen.LiveCounters.new()
+        let use_tui = !opts.no_tui && opts.output == .Text
+
+        let summary = provide { std.tasks.PoolTasks } {
+            if use_tui {
+                provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+                    execute_with_tui(plan, target_label, stop_flag, live, signals)?
+                }
+            } else {
+                execute_headless(plan, stop_flag, live, signals)?
+            }
+        }
+
+        let report = match opts.output {
+            .Text => format_text_report(target_label, opts.connections, opts.workers, opts.pipeline, summary)
+            .Json => format_json_report(target_label, opts.connections, opts.workers, opts.pipeline, summary)
+            .Csv => format_csv_report(summary)
+        }
+        std.sys.Stdio.write_out(report)?
+
+        let failures = scenario.evaluate_thresholds(
+            opts.thresholds,
+            summary.rps(),
+            summary.hist.percentile_us(9900u64),
+            summary.error_rate_pct(),
+        )
+        if !failures.is_empty() {
+            for i in 0u64..failures.len() {
+                std.sys.Stdio.eprintln("bloodwrk CI gate failed: ${failures[i]}")
+            }
+            return 2u8
+        }
+        0u8
+    } catch {
+        scenario.ConfigError { message } => {
+            std.sys.Stdio.eprintln("bloodwrk: $message")
+            2u8
+        }
+        h1client.BuildError { message } => {
+            std.sys.Stdio.eprintln("bloodwrk: $message")
+            2u8
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodwrk: I/O error")
+            1u8
+        }
+    }
+}
+
+test "cli parser handles oha/wrk flags, repeatable headers, CI gates, and report formats" {
+    let o = parse_cli_args([
+        "-c", "64", "-t", "4", "-n", "10000", "-m", "POST",
+        "-H", "Accept: application/json", "-H", "X-Key: abc",
+        "--pipeline", "4", "--warmup", "500ms", "--max-p99-ms", "2.5",
+        "--output", "json", "http://127.0.0.1:8080/ok",
+    ])?
+    assert o.connections == 64u32
+    assert o.workers == 4u32
+    assert o.max_requests == 10_000u64
+    assert o.duration_ms == 0u64
+    assert o.headers.len() == 2u64
+    assert o.pipeline == 4u32
+    assert o.warmup_ms == 500u64
+    assert o.thresholds.max_p99_us == 2500u64
+    assert o.output == .Json
+
+    let s = loadgen.RunSummary.empty()
+    s.elapsed_ns = 1_000_000_000u64
+    s.completed = 100u64
+    s.status_2xx = 100u64
+    s.hist.record_many(250u64, 100u64)
+    let txt = format_text_report("http://127.0.0.1:8080/ok", 8u32, 2u32, 1u32, s)
+    assert txt.contains("Requests/sec:") && txt.contains("Latency distribution:")
+    let js = format_json_report("http://127.0.0.1:8080/ok", 8u32, 2u32, 1u32, s)
+    assert js.contains("\"completed\":100") && js.contains("\"p99\":250")
+    let csv = format_csv_report(s)
+    assert csv.contains("completed,errors,rps")
+}
