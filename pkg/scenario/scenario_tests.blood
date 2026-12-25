@@ -9,6 +9,9 @@ test "parse_duration_ms handles ms, s, m, h, bare seconds, and rejects invalid" 
     assert parse_duration_ms("5")? == 5_000u64
     assert (try parse_duration_ms("abc")).is_err()
     assert (try parse_duration_ms("")).is_err()
+    // Reject overflowing durations (> 24h) cleanly without integer overflow traps.
+    assert (try parse_duration_ms("99999999999999h")).is_err()
+    assert (try parse_duration_ms("25h")).is_err()
 }
 
 test "parse_target_url parses IPv4, hostname, IPv6, query, and rejects https://" {

@@ -73,9 +73,11 @@ test "parse_response_head handles CL, chunked, HEAD/204/304, HTTP/1.0, and stric
         _ => assert false
     }
 
-    // Conflicting CL + TE must error.
+    // Conflicting CL + TE and non-final chunked TE must error.
     let raw_bad = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n")
     assert parse_response_head(raw_bad, false) == .Error
+    let raw_bad_te = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n")
+    assert parse_response_head(raw_bad_te, false) == .Error
 }
 
 test "ChunkSkipper decodes multi-chunk + trailers including 1-byte trickle" {

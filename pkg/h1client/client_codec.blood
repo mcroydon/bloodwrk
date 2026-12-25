@@ -129,6 +129,27 @@ priv fn parse_u64_strict(b: [u8]) -> Option<u64> {
     .Some(acc)
 }
 
+/// True if the final comma-separated token in `val` equals `needle` (RFC 9112 §6.3 outer transfer-coding).
+priv fn header_final_token_eq(val: [u8], needle: str) -> bool {
+    let n = val.len()
+    let end = loop (i: u64 = n) {
+        if i == 0u64 || (!is_ows(val[i - 1u64]) && val[i - 1u64] != ',') { break i }
+        continue(i - 1u64)
+    }
+    if end == 0u64 {
+        return false
+    }
+    let start = loop (i: u64 = end) {
+        if i == 0u64 || val[i - 1u64] == ',' { break i }
+        continue(i - 1u64)
+    }
+    let trimmed = loop (i: u64 = start) {
+        if i >= end || !is_ows(val[i]) { break i }
+        continue(i + 1u64)
+    }
+    trimmed < end && eq_icase(val[trimmed..end], needle)
+}
+
 priv fn header_contains_token(val: [u8], needle: str) -> bool {
     let n = val.len()
     loop (pos: u64 = 0u64) {
@@ -397,7 +418,7 @@ pub fn parse_response_head(buf: [u8], is_head_req: bool) -> RespHeadParse {
                 if has_cl {
                     return .Error
                 }
-                if header_contains_token(val, "chunked") {
+                if header_final_token_eq(val, "chunked") {
                     has_chunked = true
                 } else {
                     return .Error

@@ -246,10 +246,10 @@ pub fn build_display_bins(h: HdrHistogram, num_bins: u64) -> Vec<DisplayBin> {
     if h.total_count == 0u64 || num_bins == 0u64 {
         return out
     }
-    let lo = h.min_val
-    let hi = h.max_val
+    let lo = if h.min_val > MAX_TRACKABLE_US { MAX_TRACKABLE_US } else { h.min_val }
+    let hi = if h.max_val > MAX_TRACKABLE_US { MAX_TRACKABLE_US } else { h.max_val }
     let span = if hi > lo { hi - lo } else { 1u64 }
-    let step = (span + num_bins - 1u64) / num_bins
+    let step = (span / num_bins) + (if (span % num_bins) > 0u64 { 1u64 } else { 0u64 })
     let safe_step = if step == 0u64 { 1u64 } else { step }
 
     out.reserve(num_bins)

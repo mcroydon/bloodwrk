@@ -73,6 +73,14 @@ test "formatting helpers render durations, rates, bars, and sparklines cleanly" 
     assert render_bar(5u64, 10u64, 10u64) == "■■■■■"
     let sp = render_sparkline([0u64, 50u64, 100u64], 10u64)
     assert !sp.is_empty()
+    // Extreme u64 values never overflow render_bar, render_sparkline, or build_display_bins.
+    let big = 18_446_744_073_709_551_615u64
+    assert !render_bar(big, big, 32u64).is_empty()
+    assert !render_sparkline([0u64, big], 8u64).is_empty()
+    let h_big = HdrHistogram.new()
+    h_big.record(1u64)
+    h_big.record(big)
+    assert build_display_bins(h_big, 10u64).len() == 10u64
 }
 
 test "fuzz: arbitrary HDR recordings and merges never trap and keep percentiles monotonic" (seed: u64, mut t: std.Tape) {

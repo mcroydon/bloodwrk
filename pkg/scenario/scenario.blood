@@ -2,6 +2,7 @@
 namespace scenario
 
 pub const VERSION: str = "0.1.0"
+pub const MAX_DURATION_MS: u64 = 86_400_000u64 // 24 hours (prevents u64 ns overflow)
 
 /// Configuration or CLI argument validation error.
 @derive(Eq, Show)
@@ -46,6 +47,13 @@ priv fn parse_u64_digits(s: str) -> Option<u64> {
     .Some(acc)
 }
 
+priv fn checked_duration_ms(v: u64, mult: u64, raw: str) -> u64 fails { ConfigError } {
+    if v > MAX_DURATION_MS / mult {
+        fail ConfigError { message: "duration exceeds 24h maximum: $raw" }
+    }
+    v * mult
+}
+
 /// Parses a human duration string (`500ms`, `10s`, `2m`, `1h`, or bare seconds `10`) into milliseconds.
 pub fn parse_duration_ms(raw: str) -> u64 fails { ConfigError } {
     let s = raw.trim()
@@ -55,30 +63,30 @@ pub fn parse_duration_ms(raw: str) -> u64 fails { ConfigError } {
     if s.ends_with("ms") {
         let num = s[0u64..(s.len() - 2u64)]
         match parse_u64_digits(num) {
-            .Some(v) => v
+            .Some(v) => checked_duration_ms(v, 1u64, raw)?
             .None => fail ConfigError { message: "invalid duration: $raw" }
         }
     } else if s.ends_with("s") {
         let num = s[0u64..(s.len() - 1u64)]
         match parse_u64_digits(num) {
-            .Some(v) => v * 1000u64
+            .Some(v) => checked_duration_ms(v, 1000u64, raw)?
             .None => fail ConfigError { message: "invalid duration: $raw" }
         }
     } else if s.ends_with("m") {
         let num = s[0u64..(s.len() - 1u64)]
         match parse_u64_digits(num) {
-            .Some(v) => v * 60_000u64
+            .Some(v) => checked_duration_ms(v, 60_000u64, raw)?
             .None => fail ConfigError { message: "invalid duration: $raw" }
         }
     } else if s.ends_with("h") {
         let num = s[0u64..(s.len() - 1u64)]
         match parse_u64_digits(num) {
-            .Some(v) => v * 3_600_000u64
+            .Some(v) => checked_duration_ms(v, 3_600_000u64, raw)?
             .None => fail ConfigError { message: "invalid duration: $raw" }
         }
     } else {
         match parse_u64_digits(s) {
-            .Some(v) => v * 1000u64
+            .Some(v) => checked_duration_ms(v, 1000u64, raw)?
             .None => fail ConfigError { message: "invalid duration (expected e.g. 500ms, 10s, 2m): $raw" }
         }
     }

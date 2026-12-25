@@ -25,10 +25,47 @@ priv fn pad_left(s: str, width: u64) -> str {
     out.to_str() ?? s.clone()
 }
 
+/// Strips ASCII control bytes (< 0x20 and 0x7F, including ANSI escapes) for safe terminal text output.
+priv fn sanitize_terminal_str(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 0x20u8 && c != 0x7Fu8 {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Escapes a string per RFC 8259 JSON string rules (quotes, backslashes, and control characters).
+priv fn escape_json_str(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c >= 0x20u8 && c != 0x7Fu8 {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
 /// Formats the full `oha`-style human-readable benchmark report (summary, percentiles,
 /// Unicode latency histogram bars, and status/error breakdown).
 pub fn format_text_report(target_label: str, conns: u32, workers: u32, pipeline: u32, s: loadgen.RunSummary) -> str {
     let out = std.bytes.Bytes.with_capacity(2048u64)
+    let safe_target = sanitize_terminal_str(target_label)
     let elapsed_s = s.elapsed_ns.to_f64() / 1_000_000_000.0
     let total_err = s.total_errors()
     let total_attempts = s.completed + total_err
@@ -39,7 +76,7 @@ pub fn format_text_report(target_label: str, conns: u32, workers: u32, pipeline:
     }
 
     out.push_str("Summary (")
-    out.push_str(target_label)
+    out.push_str(safe_target)
     out.push_str(" | c=")
     out.push_u64(conns.to_u64())
     out.push_str(" t=")
@@ -138,7 +175,7 @@ pub fn format_text_report(target_label: str, conns: u32, workers: u32, pipeline:
 /// Formats a machine-readable JSON benchmark report (`--output json`).
 pub fn format_json_report(target_label: str, conns: u32, workers: u32, pipeline: u32, s: loadgen.RunSummary) -> str {
     let elapsed_s = s.elapsed_ns.to_f64() / 1_000_000_000.0
-    let esc_target = target_label.replace("\\", "\\\\").replace("\"", "\\\"")
+    let esc_target = escape_json_str(target_label)
     let p50 = s.hist.percentile_us(5000u64)
     let p75 = s.hist.percentile_us(7500u64)
     let p90 = s.hist.percentile_us(9000u64)

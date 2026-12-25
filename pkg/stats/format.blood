@@ -55,7 +55,7 @@ pub fn render_bar(count: u64, max_count: u64, width: u64) -> str {
     if width == 0u64 || max_count == 0u64 || count == 0u64 {
         return ""
     }
-    let filled = (count * width) / max_count
+    let filled = ((count.to_f64() * width.to_f64()) / max_count.to_f64()).to_u64()
     let cells = if filled == 0u64 { 1u64 } else if filled > width { width } else { filled }
     let out = std.bytes.Bytes.with_capacity(cells * 3u64)
     for _ in 0u64..cells {
@@ -77,8 +77,9 @@ pub fn render_sparkline(samples: Vec<u64>, width: u64) -> str {
         }
     }
     let out = std.bytes.Bytes.with_capacity((samples.len() - start) * 3u64)
+    let max_f = max_v.to_f64()
     for i in start..samples.len() {
-        let lvl = (samples[i] * 7u64) / max_v
+        let lvl = ((samples[i].to_f64() * 7.0) / max_f).to_u64()
         let glyph = match lvl {
             0u64 => "▁"
             1u64 => "▂"

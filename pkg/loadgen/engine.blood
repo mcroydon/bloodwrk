@@ -18,6 +18,7 @@ priv const RX_CHUNK_BYTES: u64 = 65_536u64
 priv const POLL_SLICE_NS: u64 = 10_000_000u64 // 10 ms tick for timeouts, snapshots, & stop checks
 priv const SNAPSHOT_FLUSH_NS: u64 = 50_000_000u64 // 50 ms live counter flush (zero hot-path contention)
 priv const SWEEP_INTERVAL_NS: u64 = 100_000_000u64 // 100 ms timeout sweep
+priv const MAX_INTERIM_RESPONSES: u8 = 8u8
 
 /// Resolved network endpoint for workers to dial without runtime DNS lookups.
 @derive(Eq, Show)
@@ -179,8 +180,9 @@ priv struct ConnSlot {
     interest: u8
     phase: SlotPhase
     tx_off: u64
-    tx_limit: u64
+    tx_use_batch: bool
     in_flight: u32
+    interim_count: u8
     req_start_ns: u64
     deadline_ns: u64
     resp_keep_alive: bool
@@ -196,8 +198,9 @@ priv fn ConnSlot.empty() -> ConnSlot {
         interest: INTEREST_NONE,
         phase: .Closed,
         tx_off: 0u64,
-        tx_limit: 0u64,
+        tx_use_batch: false,
         in_flight: 0u32,
+        interim_count: 0u8,
         req_start_ns: 0u64,
         deadline_ns: 0u64,
         resp_keep_alive: true,
@@ -320,8 +323,9 @@ priv fn close_slot(mut poll: std.sys.Poller, mut slot: ConnSlot, live: LiveCount
     }
     slot.phase = .Closed
     slot.tx_off = 0u64
-    slot.tx_limit = 0u64
+    slot.tx_use_batch = false
     slot.in_flight = 0u32
+    slot.interim_count = 0u8
     slot.rx.clear()
 }
 
@@ -359,13 +363,13 @@ priv fn record_status(mut sum: RunSummary, mut delta: WorkerDelta, status: u16, 
     }
 }
 
-/// Sends the next request (or pipeline batch of up to `pipeline` requests) on an open connected slot.
+/// Sends the next request (or pipeline batch of `pipeline` requests) on an open connected slot.
 priv fn start_next_request(
     mut poll: std.sys.Poller,
     mut slot: ConnSlot,
     slot_idx: u64,
-    wire_req: std.bytes.Bytes,
-    single_len: u64,
+    wire_single: std.bytes.Bytes,
+    wire_batch: std.bytes.Bytes,
     pipeline: u32,
     timeout_ns: u64,
     mut sum: RunSummary,
@@ -375,28 +379,33 @@ priv fn start_next_request(
     mut quota_left: u64,
     use_quota: bool,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let batch: u32 = if use_quota {
+    let p64 = pipeline.to_u64()
+    let (batch, use_batch): (u32, bool) = if use_quota {
         if quota_left == 0u64 {
             return false
         }
-        let p64 = pipeline.to_u64()
-        let take = if quota_left < p64 { quota_left } else { p64 }
-        quota_left = quota_left - take
-        take.to_u32()
+        if pipeline > 1u32 && quota_left >= p64 {
+            quota_left = quota_left - p64
+            (pipeline, true)
+        } else {
+            quota_left = quota_left - 1u64
+            (1u32, false)
+        }
     } else {
-        pipeline
+        (pipeline, pipeline > 1u32)
     }
 
     let now_ns = std.sys.Clock.now()
     slot.req_start_ns = now_ns
     slot.deadline_ns = if timeout_ns > 0u64 { now_ns + timeout_ns } else { 0u64 }
     slot.tx_off = 0u64
-    slot.tx_limit = single_len * batch.to_u64()
+    slot.tx_use_batch = use_batch
     slot.in_flight = batch
+    slot.interim_count = 0u8
     slot.phase = .Sending
 
     // Attempt immediate non-blocking write (hits 1-syscall fast path on loopback/LAN!).
-    drive_send(mut poll, mut slot, slot_idx, wire_req, mut sum, mut delta, live, recording)
+    drive_send(mut poll, mut slot, slot_idx, wire_single, wire_batch, mut sum, mut delta, live, recording)
     true
 }
 
@@ -404,7 +413,8 @@ priv fn drive_send(
     mut poll: std.sys.Poller,
     mut slot: ConnSlot,
     slot_idx: u64,
-    wire_req: std.bytes.Bytes,
+    wire_single: std.bytes.Bytes,
+    wire_batch: std.bytes.Bytes,
     mut sum: RunSummary,
     mut delta: WorkerDelta,
     live: LiveCounters,
@@ -413,19 +423,15 @@ priv fn drive_send(
     if slot.fd < 0i32 || slot.phase != .Sending {
         return
     }
+    let tx_len = if slot.tx_use_batch { wire_batch.len() } else { wire_single.len() }
     let f = std.os.from_raw(slot.fd)
     let failed = false
     let blocked = false
-    while slot.tx_off < slot.tx_limit {
-        let rem = slot.tx_limit - slot.tx_off
-        let res = if slot.tx_limit == wire_req.len() {
-            try std.sys.Net.send_from(f, wire_req, slot.tx_off)
+    while slot.tx_off < tx_len {
+        let res = if slot.tx_use_batch {
+            try std.sys.Net.send_from(f, wire_batch, slot.tx_off)
         } else {
-            let chunk = wire_req.view_of()[slot.tx_off..slot.tx_limit]
-            try {
-                std.sys.Net.send(f, chunk)?
-                rem
-            }
+            try std.sys.Net.send_from(f, wire_single, slot.tx_off)
         }
         match res {
             .Ok(n) => {
@@ -458,7 +464,7 @@ priv fn drive_send(
         close_slot(mut poll, mut slot, live)
         return
     }
-    if slot.tx_off >= slot.tx_limit {
+    if slot.tx_off >= tx_len {
         slot.phase = .ReadingHead
         slot.interest = sync_interest(mut poll, slot.fd, slot_idx, slot.interest, INTEREST_R)
     } else if blocked {
@@ -471,8 +477,8 @@ priv fn dial_slot(
     mut slot: ConnSlot,
     slot_idx: u64,
     target: DialTarget,
-    wire_req: std.bytes.Bytes,
-    single_len: u64,
+    wire_single: std.bytes.Bytes,
+    wire_batch: std.bytes.Bytes,
     pipeline: u32,
     timeout_ns: u64,
     mut sum: RunSummary,
@@ -497,7 +503,7 @@ priv fn dial_slot(
                     let _ = live.active_conns.fetch_add(1u64, .Relaxed)
                     if recording { sum.connects = sum.connects + 1u64 }
                     let _ = start_next_request(
-                        mut poll, mut slot, slot_idx, wire_req, single_len, pipeline, timeout_ns,
+                        mut poll, mut slot, slot_idx, wire_single, wire_batch, pipeline, timeout_ns,
                         mut sum, mut delta, live, recording, mut quota_left, use_quota,
                     )
                 }
@@ -541,7 +547,7 @@ priv fn dial_slot(
                     let _ = live.active_conns.fetch_add(1u64, .Relaxed)
                     if recording { sum.connects = sum.connects + 1u64 }
                     let _ = start_next_request(
-                        mut poll, mut slot, slot_idx, wire_req, single_len, pipeline, timeout_ns,
+                        mut poll, mut slot, slot_idx, wire_single, wire_batch, pipeline, timeout_ns,
                         mut sum, mut delta, live, recording, mut quota_left, use_quota,
                     )
                 }
@@ -562,8 +568,8 @@ priv fn process_rx_buffer(
     mut poll: std.sys.Poller,
     mut slot: ConnSlot,
     slot_idx: u64,
-    wire_req: std.bytes.Bytes,
-    single_len: u64,
+    wire_single: std.bytes.Bytes,
+    wire_batch: std.bytes.Bytes,
     pipeline: u32,
     is_head_req: bool,
     want_keep_alive: bool,
@@ -614,9 +620,19 @@ priv fn process_rx_buffer(
                 .Complete { meta } => {
                     consume_rx(mut slot.rx, meta.head_len)
                     if meta.is_interim {
-                        // Skip 1xx informational response and continue parsing final response head.
+                        // Guard against hostile infinite 1xx interim response streams.
+                        if slot.interim_count >= MAX_INTERIM_RESPONSES {
+                            if recording {
+                                sum.err_http = sum.err_http + 1u64
+                                delta.err_total = delta.err_total + 1u64
+                            }
+                            close_slot(mut poll, mut slot, live)
+                            return
+                        }
+                        slot.interim_count = slot.interim_count + 1u8
                         continue
                     }
+                    slot.interim_count = 0u8
                     slot.resp_status = meta.status
                     slot.resp_keep_alive = want_keep_alive && meta.keep_alive
                     slot.body_mode = match meta.framing {
@@ -715,7 +731,7 @@ priv fn process_rx_buffer(
 
         // Reuse the live keep-alive socket immediately (0 kevent syscalls!).
         let sent_more = start_next_request(
-            mut poll, mut slot, slot_idx, wire_req, single_len, pipeline, timeout_ns,
+            mut poll, mut slot, slot_idx, wire_single, wire_batch, pipeline, timeout_ns,
             mut sum, mut delta, live, recording, mut quota_left, use_quota,
         )
         if !sent_more {
@@ -728,8 +744,8 @@ priv fn process_rx_buffer(
 /// Runs one independent `std.sys.Poll` worker thread for `worker_conns` concurrent connections.
 priv fn run_worker(
     target: DialTarget,
-    wire_req: std.bytes.Bytes,
-    single_len: u64,
+    wire_single: std.bytes.Bytes,
+    wire_batch: std.bytes.Bytes,
     is_head_req: bool,
     keep_alive: bool,
     pipeline: u32,
@@ -764,7 +780,7 @@ priv fn run_worker(
         }
         let sl = std.mem.replace(mut slots[i], ConnSlot.empty())
         dial_slot(
-            mut poll, mut sl, i, target, wire_req, single_len, pipeline, timeout_ns,
+            mut poll, mut sl, i, target, wire_single, wire_batch, pipeline, timeout_ns,
             mut sum, mut delta, live, init_rec, mut quota_left, use_quota,
         )
         slots[i] = move sl
@@ -829,7 +845,7 @@ priv fn run_worker(
                             close_slot(mut poll, mut sl, live)
                         } else if keep_running {
                             let started_more = start_next_request(
-                                mut poll, mut sl, idx, wire_req, single_len, pipeline, timeout_ns,
+                                mut poll, mut sl, idx, wire_single, wire_batch, pipeline, timeout_ns,
                                 mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
                             )
                             if !started_more {
@@ -841,7 +857,7 @@ priv fn run_worker(
                     }
                 } else {
                     if sl.phase == .Sending && ev.writable {
-                        drive_send(mut poll, mut sl, idx, wire_req, mut sum, mut delta, live, tick_rec)
+                        drive_send(mut poll, mut sl, idx, wire_single, wire_batch, mut sum, mut delta, live, tick_rec)
                     }
                     if sl.fd >= 0i32 && (sl.phase == .ReadingHead || sl.phase == .ReadingBody) && (ev.readable || dead) {
                         let f = std.os.from_raw(sl.fd)
@@ -855,14 +871,14 @@ priv fn run_worker(
                                         delta.bytes_read = delta.bytes_read + n
                                     }
                                     process_rx_buffer(
-                                        mut poll, mut sl, idx, wire_req, single_len, pipeline,
+                                        mut poll, mut sl, idx, wire_single, wire_batch, pipeline,
                                         is_head_req, keep_alive, timeout_ns, false, keep_running,
                                         mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
                                     )
                                 } else {
                                     // Peer closed cleanly (EOF).
                                     process_rx_buffer(
-                                        mut poll, mut sl, idx, wire_req, single_len, pipeline,
+                                        mut poll, mut sl, idx, wire_single, wire_batch, pipeline,
                                         is_head_req, keep_alive, timeout_ns, true, keep_running,
                                         mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
                                     )
@@ -871,7 +887,7 @@ priv fn run_worker(
                             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
                                 if dead {
                                     process_rx_buffer(
-                                        mut poll, mut sl, idx, wire_req, single_len, pipeline,
+                                        mut poll, mut sl, idx, wire_single, wire_batch, pipeline,
                                         is_head_req, keep_alive, timeout_ns, true, keep_running,
                                         mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
                                     )
@@ -891,7 +907,7 @@ priv fn run_worker(
                 // Reconnect closed slot immediately if run is still active.
                 if sl.phase == .Closed && keep_running && (!use_quota || quota_left > 0u64) {
                     dial_slot(
-                        mut poll, mut sl, idx, target, wire_req, single_len, pipeline, timeout_ns,
+                        mut poll, mut sl, idx, target, wire_single, wire_batch, pipeline, timeout_ns,
                         mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
                     )
                 }
@@ -913,7 +929,7 @@ priv fn run_worker(
                 }
                 if sl.phase == .Closed && keep_running && (!use_quota || quota_left > 0u64) {
                     dial_slot(
-                        mut poll, mut sl, i, target, wire_req, single_len, pipeline, timeout_ns,
+                        mut poll, mut sl, i, target, wire_single, wire_batch, pipeline, timeout_ns,
                         mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
                     )
                 }
@@ -951,12 +967,12 @@ pub fn execute_run(
     let n_workers = if raw_w > conns { conns } else { raw_w }
     let pipeline = if plan.pipeline == 0u32 { 1u32 } else { plan.pipeline }
     let single_len = plan.wire_req.len()
+    let wire_single = std.bytes.Bytes.with_capacity(single_len)
+    wire_single.push_bytes(plan.wire_req.view_of())
     let wire_batch = if pipeline > 1u32 {
         h1client.build_pipelined_bytes(plan.wire_req.view_of(), pipeline)
     } else {
-        let copy = std.bytes.Bytes.with_capacity(single_len)
-        copy.push_bytes(plan.wire_req.view_of())
-        copy
+        std.bytes.Bytes.new()
     }
 
     let start_ns = std.sys.Clock.now()
@@ -983,8 +999,8 @@ pub fn execute_run(
             let t = fork {
                 run_worker(
                     plan.target,
+                    wire_single,
                     wire_batch,
-                    single_len,
                     plan.is_head_req,
                     plan.keep_alive,
                     pipeline,

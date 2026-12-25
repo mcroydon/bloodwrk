@@ -237,6 +237,9 @@ pub fn main() -> u8 needs {
         } else {
             std.bytes.of_str(opts.body_str)
         }
+        if body_bytes.len() > 16_777_216u64 {
+            fail scenario.ConfigError { message: "request body exceeds 16 MiB limit" }
+        }
         let wire_req = h1client.build_request_bytes(
             opts.method,
             spec.target_path,
@@ -245,6 +248,9 @@ pub fn main() -> u8 needs {
             body_bytes,
             opts.keep_alive,
         )?
+        if wire_req.len() * opts.pipeline.to_u64() > 67_108_864u64 {
+            fail scenario.ConfigError { message: "pipelined request batch exceeds 64 MiB limit" }
+        }
         let is_head = opts.method == "HEAD" || opts.method == "head"
         let target_label = if opts.unix_socket.is_empty() {
             opts.url.clone()
@@ -345,4 +351,10 @@ test "cli parser handles oha/wrk flags, repeatable headers, CI gates, and report
     assert js.contains("\"completed\":100") && js.contains("\"p99\":250")
     let csv = format_csv_report(s)
     assert csv.contains("completed,errors,rps")
+
+    // Control characters and ANSI escapes in target labels are sanitized in text & JSON reports.
+    let evil_txt = format_text_report("http://a/\x1b[2J\r\n", 1u32, 1u32, 1u32, s)
+    assert !evil_txt.contains("\x1b")
+    let evil_js = format_json_report("http://a/\"x\"\n\r\t", 1u32, 1u32, 1u32, s)
+    assert evil_js.contains("\\\"x\\\"\\n\\r\\t")
 }
