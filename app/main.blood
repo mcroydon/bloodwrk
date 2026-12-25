@@ -355,11 +355,13 @@ test "cli parser handles oha/wrk flags, repeatable headers, CI gates, and report
     s.elapsed_ns = 1_000_000_000u64
     s.completed = 100u64
     s.status_2xx = 100u64
+    s.status_codes[200u64] = 100u64
     s.hist.record_many(250u64, 100u64)
+    s.ttfb_hist.record_many(180u64, 100u64)
     let txt = format_text_report("http://127.0.0.1:8080/ok", 8u32, 2u32, 1u32, s)
-    assert txt.contains("Requests/sec:") && txt.contains("Latency distribution:")
+    assert txt.contains("Requests/sec:") && txt.contains("Latency distribution:") && txt.contains("[200]  100 responses") && txt.contains("TTFB (P50/99):")
     let js = format_json_report("http://127.0.0.1:8080/ok", 8u32, 2u32, 1u32, s)
-    assert js.contains("\"completed\":100") && js.contains("\"p99\":250")
+    assert js.contains("\"completed\":100") && js.contains("\"p99\":250") && js.contains("\"status_codes\":{\"200\":100}") && js.contains("\"ttfb_us\":")
     let csv = format_csv_report(s)
     assert csv.contains("completed,errors,rps")
 

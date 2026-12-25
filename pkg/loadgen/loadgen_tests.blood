@@ -138,6 +138,8 @@ test "end-to-end loadgen completes exact fixed request count over keep-alive and
         let sum1 = res1?
         assert sum1.completed == 400u64
         assert sum1.status_2xx == 400u64
+        assert sum1.status_codes[200u64] == 400u64
+        assert sum1.ttfb_hist.count() == 400u64
         assert sum1.total_errors() == 0u64
         assert sum1.hist.count() == 400u64
         assert sum1.connects <= 16u64

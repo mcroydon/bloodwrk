@@ -114,7 +114,15 @@ pub fn format_text_report(target_label: str, conns: u32, workers: u32, pipeline:
     out.push_str(")\n")
     out.push_str("  Slowest:       ")
     out.push_str(stats.format_us(s.hist.max_val))
-    out.push_str("\n\n")
+    out.push_str("\n")
+    if s.ttfb_hist.count() > 0u64 {
+        out.push_str("  TTFB (P50/99): ")
+        out.push_str(stats.format_us(s.ttfb_hist.percentile_us(5000u64)))
+        out.push_str(" / ")
+        out.push_str(stats.format_us(s.ttfb_hist.percentile_us(9900u64)))
+        out.push_str("\n")
+    }
+    out.push_str("\n")
 
     out.push_str("Latency distribution:\n")
     let pcts: [u64; 8] = [1000u64, 2500u64, 5000u64, 7500u64, 9000u64, 9500u64, 9900u64, 9990u64]
@@ -155,11 +163,21 @@ pub fn format_text_report(target_label: str, conns: u32, workers: u32, pipeline:
     }
 
     out.push_str("Status code distribution:\n")
-    if s.status_2xx > 0u64 { out.push_str("  [2xx]  ${s.status_2xx} responses\n") }
-    if s.status_3xx > 0u64 { out.push_str("  [3xx]  ${s.status_3xx} responses\n") }
-    if s.status_4xx > 0u64 { out.push_str("  [4xx]  ${s.status_4xx} responses\n") }
-    if s.status_5xx > 0u64 { out.push_str("  [5xx]  ${s.status_5xx} responses\n") }
-    if s.status_other > 0u64 { out.push_str("  [oth]  ${s.status_other} responses\n") }
+    let printed_exact = false
+    for code in 100u64..s.status_codes.len() {
+        let c = s.status_codes[code]
+        if c > 0u64 {
+            out.push_str("  [${code}]  ${c} responses\n")
+            printed_exact = true
+        }
+    }
+    if !printed_exact {
+        if s.status_2xx > 0u64 { out.push_str("  [2xx]  ${s.status_2xx} responses\n") }
+        if s.status_3xx > 0u64 { out.push_str("  [3xx]  ${s.status_3xx} responses\n") }
+        if s.status_4xx > 0u64 { out.push_str("  [4xx]  ${s.status_4xx} responses\n") }
+        if s.status_5xx > 0u64 { out.push_str("  [5xx]  ${s.status_5xx} responses\n") }
+        if s.status_other > 0u64 { out.push_str("  [oth]  ${s.status_other} responses\n") }
+    }
 
     if total_err > 0u64 {
         out.push_str("\nError distribution:\n")
@@ -229,6 +247,18 @@ pub fn format_json_report(target_label: str, conns: u32, workers: u32, pipeline:
     out.push_u64(p9999)
     out.push_str(",\"max\":")
     out.push_u64(s.hist.max_val)
+    out.push_str("},\"ttfb_us\":{\"min\":")
+    out.push_u64(s.ttfb_hist.min_val)
+    out.push_str(",\"mean\":")
+    out.push_str(stats.format_f64_2(s.ttfb_hist.mean_us()))
+    out.push_str(",\"p50\":")
+    out.push_u64(s.ttfb_hist.percentile_us(5000u64))
+    out.push_str(",\"p95\":")
+    out.push_u64(s.ttfb_hist.percentile_us(9500u64))
+    out.push_str(",\"p99\":")
+    out.push_u64(s.ttfb_hist.percentile_us(9900u64))
+    out.push_str(",\"max\":")
+    out.push_u64(s.ttfb_hist.max_val)
     out.push_str("},\"status\":{\"2xx\":")
     out.push_u64(s.status_2xx)
     out.push_str(",\"3xx\":")
@@ -239,6 +269,19 @@ pub fn format_json_report(target_label: str, conns: u32, workers: u32, pipeline:
     out.push_u64(s.status_5xx)
     out.push_str(",\"other\":")
     out.push_u64(s.status_other)
+    out.push_str("},\"status_codes\":{")
+    let first_sc = true
+    for code in 100u64..s.status_codes.len() {
+        let c = s.status_codes[code]
+        if c > 0u64 {
+            if !first_sc { out.push_byte(',') }
+            first_sc = false
+            out.push_byte('"')
+            out.push_u64(code)
+            out.push_str("\":")
+            out.push_u64(c)
+        }
+    }
     out.push_str("},\"error_detail\":{\"connect\":")
     out.push_u64(s.err_connect)
     out.push_str(",\"timeout\":")

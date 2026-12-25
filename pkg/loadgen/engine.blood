@@ -78,6 +78,8 @@ pub fn LiveCounters.new() -> LiveCounters {
 /// Aggregated final metrics from one worker or merged across all workers.
 pub struct RunSummary {
     pub hist: stats.HdrHistogram
+    pub ttfb_hist: stats.HdrHistogram
+    pub status_codes: Vec<u64>
     pub elapsed_ns: u64
     pub completed: u64
     pub status_2xx: u64
@@ -95,8 +97,14 @@ pub struct RunSummary {
 }
 
 pub fn RunSummary.empty() -> RunSummary {
+    let sc: Vec<u64> = Vec.with_capacity(600u64)
+    for _ in 0u64..600u64 {
+        sc.push(0u64)
+    }
     RunSummary {
         hist: stats.HdrHistogram.new(),
+        ttfb_hist: stats.HdrHistogram.new(),
+        status_codes: move sc,
         elapsed_ns: 0u64,
         completed: 0u64,
         status_2xx: 0u64,
@@ -145,6 +153,14 @@ pub fn RunSummary.error_rate_pct(s: RunSummary) -> f64 {
 
 pub fn RunSummary.merge(mut dst: RunSummary, src: RunSummary) {
     dst.hist.merge(src.hist)
+    dst.ttfb_hist.merge(src.ttfb_hist)
+    let sn = if dst.status_codes.len() < src.status_codes.len() { dst.status_codes.len() } else { src.status_codes.len() }
+    for i in 0u64..sn {
+        let c = src.status_codes[i]
+        if c > 0u64 {
+            dst.status_codes[i] = dst.status_codes[i] + c
+        }
+    }
     dst.completed = dst.completed + src.completed
     dst.status_2xx = dst.status_2xx + src.status_2xx
     dst.status_3xx = dst.status_3xx + src.status_3xx
@@ -188,6 +204,7 @@ priv struct ConnSlot {
     interim_count: u8
     sched_start_ns: u64
     req_start_ns: u64
+    first_byte_ns: u64
     deadline_ns: u64
     resp_keep_alive: bool
     resp_status: u16
@@ -207,6 +224,7 @@ priv fn ConnSlot.empty() -> ConnSlot {
         interim_count: 0u8,
         sched_start_ns: 0u64,
         req_start_ns: 0u64,
+        first_byte_ns: 0u64,
         deadline_ns: 0u64,
         resp_keep_alive: true,
         resp_status: 0u16,
@@ -342,12 +360,17 @@ priv fn consume_rx(mut buf: std.bytes.Bytes, n: u64) {
     }
 }
 
-priv fn record_status(mut sum: RunSummary, mut delta: WorkerDelta, status: u16, lat_us: u64, recording: bool) {
+priv fn record_status(mut sum: RunSummary, mut delta: WorkerDelta, status: u16, lat_us: u64, ttfb_us: u64, recording: bool) {
     if !recording {
         return
     }
     sum.completed = sum.completed + 1u64
     sum.hist.record(lat_us)
+    sum.ttfb_hist.record(ttfb_us)
+    let sc_idx = status.to_u64()
+    if sc_idx < sum.status_codes.len() {
+        sum.status_codes[sc_idx] = sum.status_codes[sc_idx] + 1u64
+    }
     delta.completed = delta.completed + 1u64
     delta.lat_sum_us = delta.lat_sum_us + lat_us
     delta.lat_count = delta.lat_count + 1u64
@@ -415,6 +438,7 @@ priv fn start_next_request(
 
     slot.sched_start_ns = sched_ns
     slot.req_start_ns = now_ns
+    slot.first_byte_ns = 0u64
     slot.deadline_ns = if timeout_ns > 0u64 { now_ns + timeout_ns } else { 0u64 }
     slot.tx_off = 0u64
     slot.tx_use_batch = use_batch
@@ -729,7 +753,9 @@ priv fn process_rx_buffer(
         // One HTTP response completed cleanly!
         let done_ns = std.sys.Clock.now()
         let lat_us = stats.compute_latency_us(slot.sched_start_ns, slot.req_start_ns, done_ns, latency_correction)
-        record_status(mut sum, mut delta, slot.resp_status, lat_us, recording)
+        let fb_ns = if slot.first_byte_ns > 0u64 { slot.first_byte_ns } else { done_ns }
+        let ttfb_us = stats.compute_latency_us(slot.sched_start_ns, slot.req_start_ns, fb_ns, latency_correction)
+        record_status(mut sum, mut delta, slot.resp_status, lat_us, ttfb_us, recording)
 
         if slot.in_flight > 0u32 {
             slot.in_flight = slot.in_flight - 1u32
@@ -927,6 +953,9 @@ priv fn run_worker(
                         match rr {
                             .Ok(n) => {
                                 if n > 0u64 {
+                                    if sl.first_byte_ns == 0u64 {
+                                        sl.first_byte_ns = tick_ns
+                                    }
                                     if tick_rec {
                                         sum.bytes_read = sum.bytes_read + n
                                         delta.bytes_read = delta.bytes_read + n
