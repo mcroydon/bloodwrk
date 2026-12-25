@@ -1,0 +1,198 @@
+/// Pure sans-I/O (`caps: []`, zero `unsafe`) TOML multi-endpoint weighted scenario loader for `bloodwrk`.
+namespace scenario
+
+pub const MAX_SCENARIO_REQUESTS: u64 = 64u64
+pub const MAX_SCENARIO_WEIGHT_SUM: u64 = 1000u64
+
+/// One weighted HTTP/1.1 request entry inside `[[requests]]`.
+@derive(Eq, Show)
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub weight: u32
+    pub headers: Vec<(str, str)>
+    pub body: str
+}
+
+/// Parsed and validated `--scenario workload.toml` configuration.
+@derive(Eq, Show)
+pub struct File {
+    pub url: str
+    pub unix_socket: str
+    pub connections: u32
+    pub workers: u32
+    pub duration_ms: u64
+    pub duration_set: bool
+    pub max_requests: u64
+    pub warmup_ms: u64
+    pub timeout_ms: u64
+    pub pipeline: u32
+    pub rate_rps: f64
+    pub latency_correction: bool
+    pub keep_alive: bool
+    pub thresholds: CiThresholds
+    pub requests: Vec<Request>
+}
+
+priv fn toml_u64_opt(tbl: toml.Value, key: str) -> Option<u64> fails { ConfigError } {
+    match tbl.get_int(key) {
+        .Some(v) => {
+            if v < 0i64 {
+                fail ConfigError { message: "scenario '$key' must be non-negative" }
+            }
+            .Some(v.to_u64())
+        }
+        .None => .None
+    }
+}
+
+priv fn toml_f64_opt(tbl: toml.Value, key: str) -> Option<f64> fails { ConfigError } {
+    match tbl.get_float(key) {
+        .Some(f) => {
+            if f < 0.0 {
+                fail ConfigError { message: "scenario '$key' must be non-negative" }
+            }
+            .Some(f)
+        }
+        .None => {
+            match tbl.get_int(key) {
+                .Some(i) => {
+                    if i < 0i64 {
+                        fail ConfigError { message: "scenario '$key' must be non-negative" }
+                    }
+                    .Some(i.to_f64())
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+/// Parses and validates a TOML workload scenario file.
+pub fn parse_scenario_toml(text: str) -> File fails { ConfigError } {
+    let doc = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail ConfigError { message: "TOML error at $line:$col: $msg" },
+    }
+
+    let url = doc.get_str("url") ?? ""
+    if url.is_empty() {
+        fail ConfigError { message: "scenario TOML requires top-level 'url'" }
+    }
+    let _ = parse_target_url(url)?
+
+    let unix_socket = doc.get_str("unix_socket") ?? ""
+    let connections = match toml_u64_opt(doc, "connections")? {
+        .Some(c) if c >= 1u64 && c <= 100_000u64 => c.to_u32()
+        .Some(_) => fail ConfigError { message: "scenario 'connections' must be in 1..=100000" }
+        .None => 32u32
+    }
+    let workers = match toml_u64_opt(doc, "workers")? {
+        .Some(w) if w >= 1u64 && w <= 128u64 => w.to_u32()
+        .Some(_) => fail ConfigError { message: "scenario 'workers' must be in 1..=128" }
+        .None => 4u32
+    }
+    let (duration_ms, duration_set): (u64, bool) = match doc.get_str("duration") {
+        .Some(ds) if !ds.is_empty() => (parse_duration_ms(ds)?, true)
+        _ => (10_000u64, false)
+    }
+    let max_requests = toml_u64_opt(doc, "requests")? ?? 0u64
+    let final_dur_ms = if max_requests > 0u64 && !duration_set { 0u64 } else { duration_ms }
+    let warmup_ms = match doc.get_str("warmup") {
+        .Some(ws) if !ws.is_empty() => parse_duration_ms(ws)?
+        _ => 0u64
+    }
+    let timeout_ms = match doc.get_str("timeout") {
+        .Some(ts) if !ts.is_empty() => parse_duration_ms(ts)?
+        _ => 5_000u64
+    }
+    let pipeline = match toml_u64_opt(doc, "pipeline")? {
+        .Some(p) if p >= 1u64 && p <= 128u64 => p.to_u32()
+        .Some(_) => fail ConfigError { message: "scenario 'pipeline' must be in 1..=128" }
+        .None => 1u32
+    }
+    let rate_rps = match toml_f64_opt(doc, "rate")? {
+        .Some(r) if r <= 100_000_000.0 => r
+        .Some(_) => fail ConfigError { message: "scenario 'rate' exceeds maximum" }
+        .None => 0.0
+    }
+    let latency_correction = doc.get_bool("latency_correction") ?? false
+    let keep_alive = doc.get_bool("keep_alive") ?? true
+
+    let th = CiThresholds {}
+    if toml_f64_opt(doc, "max_p99_ms")? is .Some(ms) {
+        if ms > 0.0 { th.max_p99_us = (ms * 1000.0).to_u64() }
+    }
+    if toml_f64_opt(doc, "min_rps")? is .Some(r) {
+        if r > 0.0 { th.min_rps = r }
+    }
+    if toml_f64_opt(doc, "max_error_rate")? is .Some(p) {
+        if p > 100.0 {
+            fail ConfigError { message: "scenario 'max_error_rate' must be in 0..=100" }
+        }
+        th.max_error_rate_pct = p
+    }
+
+    let requests: Vec<Request> = []
+    let total_weight: u64 = 0u64
+    if doc.get_array("requests") is .Some(req_arr) {
+        if req_arr.len() > MAX_SCENARIO_REQUESTS {
+            fail ConfigError { message: "scenario supports at most ${MAX_SCENARIO_REQUESTS} [[requests]] entries" }
+        }
+        for i in 0u64..req_arr.len() {
+            let rv_opt = req_arr.get_view(i)
+            let .Some(rv) = rv_opt else { continue }
+            let method = rv.get_str("method") ?? "GET"
+            let path = rv.get_str("path") ?? "/"
+            if path.is_empty() || !path.starts_with("/") {
+                fail ConfigError { message: "scenario request path must start with '/': $path" }
+            }
+            let weight = match toml_u64_opt(rv, "weight")? {
+                .Some(w) if w >= 1u64 && w <= 100u64 => w.to_u32()
+                .Some(_) => fail ConfigError { message: "scenario request weight must be in 1..=100" }
+                .None => 1u32
+            }
+            total_weight = total_weight + weight.to_u64()
+            if total_weight > MAX_SCENARIO_WEIGHT_SUM {
+                fail ConfigError { message: "scenario total request weights exceed ${MAX_SCENARIO_WEIGHT_SUM}" }
+            }
+            let body = rv.get_str("body") ?? ""
+            let hdrs: Vec<(str, str)> = []
+            if rv.get_array("headers") is .Some(h_arr) {
+                for hi in 0u64..h_arr.len() {
+                    if h_arr.get_view(hi) is .Some(.Str { v }) {
+                        hdrs.push(parse_header_arg(v)?)
+                    } else {
+                        fail ConfigError { message: "scenario request 'headers' elements must be 'Name: Value' strings" }
+                    }
+                }
+            }
+            requests.push(Request {
+                method: method.clone(),
+                path: path.clone(),
+                weight,
+                headers: move hdrs,
+                body: body.clone(),
+            })
+        }
+    }
+
+    File {
+        url: url.clone(),
+        unix_socket: unix_socket.clone(),
+        connections,
+        workers,
+        duration_ms: final_dur_ms,
+        duration_set,
+        max_requests,
+        warmup_ms,
+        timeout_ms,
+        pipeline,
+        rate_rps,
+        latency_correction,
+        keep_alive,
+        thresholds: th,
+        requests: move requests,
+    }
+}

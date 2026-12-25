@@ -53,3 +53,24 @@ test "parse_header_arg and evaluate_thresholds enforce CI budgets" {
     assert (try parse_rate_rps("0")).is_err()
     assert (try parse_rate_rps("-5")).is_err()
 }
+
+test "parse_scenario_toml parses weighted multi-endpoint workloads and rejects invalid inputs" {
+    let toml_text = "url = \"http://127.0.0.1:8080\"\nconnections = 16\nworkers = 2\nduration = \"5s\"\nwarmup = \"500ms\"\nrate = 2500\nlatency_correction = true\nmax_p99_ms = 3.5\n\n[[requests]]\nmethod = \"GET\"\npath = \"/api/items\"\nweight = 3\nheaders = [\"Accept: application/json\"]\n\n[[requests]]\nmethod = \"POST\"\npath = \"/api/items\"\nweight = 1\nheaders = [\"Content-Type: application/json\"]\nbody = \"{\\\"ok\\\":true}\"\n"
+    let sc = parse_scenario_toml(toml_text)?
+    assert sc.url == "http://127.0.0.1:8080"
+    assert sc.connections == 16u32
+    assert sc.workers == 2u32
+    assert sc.duration_ms == 5_000u64
+    assert sc.warmup_ms == 500u64
+    assert sc.rate_rps == 2500.0
+    assert sc.latency_correction
+    assert sc.thresholds.max_p99_us == 3500u64
+    assert sc.requests.len() == 2u64
+    assert sc.requests[0].weight == 3u32
+    assert sc.requests[1].method == "POST"
+    assert sc.requests[1].body == "{\"ok\":true}"
+
+    // Reject https:// and weight 0.
+    assert (try parse_scenario_toml("url = \"https://example.com\"\n")).is_err()
+    assert (try parse_scenario_toml("url = \"http://127.0.0.1:8080\"\n[[requests]]\npath = \"/ok\"\nweight = 0\n")).is_err()
+}

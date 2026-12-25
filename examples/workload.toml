@@ -1,0 +1,29 @@
+# Example weighted multi-endpoint bloodwrk scenario
+# Run with: bloodwrk --scenario examples/workload.toml
+
+url = "http://127.0.0.1:8080"
+connections = 32
+workers = 4
+duration = "10s"
+warmup = "1s"
+timeout = "5s"
+rate = 0
+latency_correction = false
+
+# Optional CI gates
+# max_p99_ms = 5.0
+# min_rps = 50000
+# max_error_rate = 0.1
+
+[[requests]]
+method = "GET"
+path = "/api/v1/items"
+weight = 8
+headers = ["Accept: application/json"]
+
+[[requests]]
+method = "POST"
+path = "/api/v1/items"
+weight = 2
+headers = ["Content-Type: application/json", "Accept: application/json"]
+body = '{"name":"bloodwrk-sample"}'
