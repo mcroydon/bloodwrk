@@ -41,12 +41,15 @@ pub struct CliOpts {
     pub no_tui: bool = false
     pub output: OutputFormat = .Text
     pub thresholds: scenario.CiThresholds = scenario.CiThresholds {}
+    pub baseline_file: str = ""
+    pub max_rps_drop_pct: f64 = 0.0
+    pub max_p99_reg_pct: f64 = 0.0
     pub show_help: bool = false
     pub show_version: bool = false
 }
 
 priv fn usage_text() -> str {
-    "bloodwrk ${VERSION} — Pure-Blood HTTP/1.1 load generator (zero crypto, zero unsafe)\n\nUSAGE:\n  bloodwrk [OPTIONS] <URL>\n\nOPTIONS:\n  -s, --scenario <FILE>      Load weighted multi-endpoint TOML scenario file\n  -c, --connections <N>      Concurrent connections (default: 32)\n  -t, --workers <N>          Evented Poll worker threads (default: 4)\n  -d, --duration <DUR>       Test duration, e.g. 500ms, 10s, 2m (default: 10s)\n  -n, --requests <N>         Fixed total request count (overrides default duration)\n  -m, --method <METHOD>      HTTP method (default: GET)\n  -H, --header <K: V>        Add custom HTTP header (repeatable)\n  -b, --body <DATA>          Inline request body string\n  -D, --body-file <PATH>     Read request body bytes from file\n      --warmup <DUR>         Warmup duration excluded from stats (default: 0s)\n      --timeout <DUR>        Per-request timeout (default: 5s)\n      --pipeline <K>         HTTP/1.1 pipelined requests per write (default: 1)\n  -q, --rate <RPS>           Open-loop constant request rate, e.g. 5000 or 10k\n      --latency-correction   Correct latency for Coordinated Omission (requires -q)\n      --unix-socket <PATH>   Connect via Unix domain socket instead of TCP\n      --no-keepalive         Send Connection: close on every request\n      --no-tui               Disable interactive live TUI (plain summary only)\n  -o, --output <FMT>         Output format: text, json, or csv (default: text)\n      --max-p99-ms <MS>      CI gate: fail (exit 2) if P99 latency exceeds MS\n      --min-rps <RPS>        CI gate: fail (exit 2) if throughput is below RPS\n      --max-error-rate <PCT> CI gate: fail (exit 2) if error % exceeds PCT\n  -V, --version              Print version and exit\n  -h, --help                 Print this help message\n"
+    "bloodwrk ${VERSION} — Pure-Blood HTTP/1.1 load generator (zero crypto, zero unsafe)\n\nUSAGE:\n  bloodwrk [OPTIONS] <URL>\n\nOPTIONS:\n  -s, --scenario <FILE>      Load weighted multi-endpoint TOML scenario file\n  -c, --connections <N>      Concurrent connections (default: 32)\n  -t, --workers <N>          Evented Poll worker threads (default: 4)\n  -d, --duration <DUR>       Test duration, e.g. 500ms, 10s, 2m (default: 10s)\n  -n, --requests <N>         Fixed total request count (overrides default duration)\n  -m, --method <METHOD>      HTTP method (default: GET)\n  -H, --header <K: V>        Add custom HTTP header (repeatable)\n  -b, --body <DATA>          Inline request body string\n  -D, --body-file <PATH>     Read request body bytes from file\n      --warmup <DUR>         Warmup duration excluded from stats (default: 0s)\n      --timeout <DUR>        Per-request timeout (default: 5s)\n      --pipeline <K>         HTTP/1.1 pipelined requests per write (default: 1)\n  -q, --rate <RPS>           Open-loop constant request rate, e.g. 5000 or 10k\n      --latency-correction   Correct latency for Coordinated Omission (requires -q)\n      --unix-socket <PATH>   Connect via Unix domain socket instead of TCP\n      --no-keepalive         Send Connection: close on every request\n      --no-tui               Disable interactive live TUI (plain summary only)\n  -o, --output <FMT>         Output format: text, json, or csv (default: text)\n      --max-p99-ms <MS>      CI gate: fail (exit 2) if P99 latency exceeds MS\n      --min-rps <RPS>        CI gate: fail (exit 2) if throughput is below RPS\n      --max-error-rate <PCT> CI gate: fail (exit 2) if error % exceeds PCT\n      --baseline <FILE>      Compare against a previous bloodwrk JSON report\n      --max-rps-drop-pct <P> CI gate: fail (exit 2) if RPS drops > P% vs baseline\n      --max-p99-reg-pct <P>  CI gate: fail (exit 2) if P99 rises > P% vs baseline\n  -V, --version              Print version and exit\n  -h, --help                 Print this help message\n"
 }
 
 /// Parses `oha`/`wrk`-compatible CLI arguments into `CliOpts`.
@@ -192,6 +195,26 @@ pub fn parse_cli_args(args: Vec<str>) -> CliOpts fails { scenario.ConfigError } 
             match v {
                 .Some(p) if p >= 0.0 && p <= 100.0 => o.thresholds.max_error_rate_pct = p
                 _ => fail scenario.ConfigError { message: "invalid --max-error-rate: ${args[i + 1u64]}" }
+            }
+            i = i + 2u64
+        } else if a == "--baseline" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            o.baseline_file = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--max-rps-drop-pct" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            let v: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            match v {
+                .Some(p) if p > 0.0 && p <= 100.0 => o.max_rps_drop_pct = p
+                _ => fail scenario.ConfigError { message: "invalid --max-rps-drop-pct: ${args[i + 1u64]}" }
+            }
+            i = i + 2u64
+        } else if a == "--max-p99-reg-pct" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            let v: Option<f64> = try std.num.parse_f64(args[i + 1u64])
+            match v {
+                .Some(p) if p > 0.0 => o.max_p99_reg_pct = p
+                _ => fail scenario.ConfigError { message: "invalid --max-p99-reg-pct: ${args[i + 1u64]}" }
             }
             i = i + 2u64
         } else if a.starts_with("-") {
@@ -395,8 +418,26 @@ pub fn main() -> u8 needs {
             }
         }
 
+        let baseline_opt: Option<BaselineReport> = if !opts.baseline_file.is_empty() {
+            let b_bytes = std.sys.Fs.read(opts.baseline_file)?
+            if b_bytes.len() > 1_048_576u64 {
+                fail scenario.ConfigError { message: "baseline JSON file exceeds 1 MiB limit" }
+            }
+            .Some(parse_baseline_json(b_bytes)?)
+        } else {
+            .None
+        }
+
         let report = match opts.output {
-            .Text => format_text_report(target_label, eff_conns, eff_workers, eff_pipeline, summary)
+            .Text => {
+                let base_txt = format_text_report(target_label, eff_conns, eff_workers, eff_pipeline, summary)
+                if baseline_opt is .Some(base) {
+                    let d = compute_baseline_diff(base, summary)
+                    "${base_txt}${format_baseline_text(base, summary, d)}"
+                } else {
+                    move base_txt
+                }
+            }
             .Json => format_json_report(target_label, eff_conns, eff_workers, eff_pipeline, summary)
             .Csv => format_csv_report(summary)
         }
@@ -408,6 +449,13 @@ pub fn main() -> u8 needs {
             summary.hist.percentile_us(9900u64),
             summary.error_rate_pct(),
         )
+        if baseline_opt is .Some(base) {
+            let d = compute_baseline_diff(base, summary)
+            let reg_fails = evaluate_baseline_gates(d, opts.max_rps_drop_pct, opts.max_p99_reg_pct)
+            for rf in move reg_fails {
+                failures.push(move rf)
+            }
+        }
         if !failures.is_empty() {
             for i in 0u64..failures.len() {
                 std.sys.Stdio.eprintln("bloodwrk CI gate failed: ${failures[i]}")

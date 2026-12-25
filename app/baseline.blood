@@ -1,0 +1,104 @@
+/// JSON baseline diffing and CI regression gates (`--baseline prev.json`) for `bloodwrk`.
+namespace bloodwrk
+
+@derive(std.Json)
+pub struct BaselineLatency {
+    pub p50: u64 = 0u64
+    pub p95: u64 = 0u64
+    pub p99: u64 = 0u64
+    pub max: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct BaselineReport {
+    pub rps: f64 = 0.0
+    pub completed: u64 = 0u64
+    pub errors: u64 = 0u64
+    pub latency_us: BaselineLatency = BaselineLatency {}
+}
+
+@derive(Eq, Show, Copy)
+pub struct BaselineDiff {
+    pub rps_delta_pct: f64
+    pub p50_delta_pct: f64
+    pub p95_delta_pct: f64
+    pub p99_delta_pct: f64
+}
+
+priv fn pct_change(old_v: f64, new_v: f64) -> f64 {
+    if old_v <= 0.0 {
+        0.0
+    } else {
+        ((new_v - old_v) * 100.0) / old_v
+    }
+}
+
+priv fn format_signed_pct(p: f64) -> str {
+    if p >= 0.0 {
+        "+${stats.format_f64_2(p)}%"
+    } else {
+        "-${stats.format_f64_2(0.0 - p)}%"
+    }
+}
+
+/// Decodes a previously saved `bloodwrk --output json` file.
+pub fn parse_baseline_json(raw: [u8]) -> BaselineReport fails { scenario.ConfigError } {
+    try {
+        std.json.decode_bytes<BaselineReport>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail scenario.ConfigError { message: "invalid baseline JSON file" },
+    }
+}
+
+/// Computes percentage deltas between `base` and the current `RunSummary`.
+pub fn compute_baseline_diff(base: BaselineReport, cur: loadgen.RunSummary) -> BaselineDiff {
+    BaselineDiff {
+        rps_delta_pct: pct_change(base.rps, cur.rps()),
+        p50_delta_pct: pct_change(base.latency_us.p50.to_f64(), cur.hist.percentile_us(5000u64).to_f64()),
+        p95_delta_pct: pct_change(base.latency_us.p95.to_f64(), cur.hist.percentile_us(9500u64).to_f64()),
+        p99_delta_pct: pct_change(base.latency_us.p99.to_f64(), cur.hist.percentile_us(9900u64).to_f64()),
+    }
+}
+
+/// Formats a compact human-readable baseline diff block appended to text reports.
+pub fn format_baseline_text(base: BaselineReport, cur: loadgen.RunSummary, d: BaselineDiff) -> str {
+    let cur_p50 = cur.hist.percentile_us(5000u64)
+    let cur_p95 = cur.hist.percentile_us(9500u64)
+    let cur_p99 = cur.hist.percentile_us(9900u64)
+    "\nBaseline comparison:\n  RPS: ${stats.format_f64_2(base.rps)} -> ${stats.format_f64_2(cur.rps())} (${format_signed_pct(d.rps_delta_pct)})\n  P50: ${stats.format_us(base.latency_us.p50)} -> ${stats.format_us(cur_p50)} (${format_signed_pct(d.p50_delta_pct)})\n  P95: ${stats.format_us(base.latency_us.p95)} -> ${stats.format_us(cur_p95)} (${format_signed_pct(d.p95_delta_pct)})\n  P99: ${stats.format_us(base.latency_us.p99)} -> ${stats.format_us(cur_p99)} (${format_signed_pct(d.p99_delta_pct)})\n"
+}
+
+/// Evaluates optional baseline regression gates (0.0 disables a gate).
+pub fn evaluate_baseline_gates(d: BaselineDiff, max_rps_drop_pct: f64, max_p99_reg_pct: f64) -> Vec<str> {
+    let fails: Vec<str> = []
+    if max_rps_drop_pct > 0.0 && d.rps_delta_pct < (0.0 - max_rps_drop_pct) {
+        fails.push("RPS regressed ${format_signed_pct(d.rps_delta_pct)} (limit -${stats.format_f64_2(max_rps_drop_pct)}%)")
+    }
+    if max_p99_reg_pct > 0.0 && d.p99_delta_pct > max_p99_reg_pct {
+        fails.push("P99 latency regressed ${format_signed_pct(d.p99_delta_pct)} (limit +${stats.format_f64_2(max_p99_reg_pct)}%)")
+    }
+    fails
+}
+
+test "baseline JSON decoding, diff formatting, and regression gates work end-to-end" {
+    let prev_json = "{\"version\":\"0.1.0\",\"target\":\"http://127.0.0.1:8080/ok\",\"rps\":100000.00,\"completed\":200000,\"errors\":0,\"latency_us\":{\"min\":50,\"mean\":200.00,\"p50\":200,\"p95\":400,\"p99\":500,\"max\":900}}\n"
+    let base = parse_baseline_json(std.bytes.of_str(prev_json))?
+    assert base.rps > 99999.0 && base.latency_us.p99 == 500u64
+
+    // Simulate a 20% RPS drop and 30% P99 regression.
+    let cur = loadgen.RunSummary.empty()
+    cur.elapsed_ns = 1_000_000_000u64
+    cur.completed = 80_000u64
+    cur.hist.record_many(650u64, 100u64)
+
+    let diff = compute_baseline_diff(base, cur)
+    assert diff.rps_delta_pct < -19.0 && diff.rps_delta_pct > -21.0
+    assert diff.p99_delta_pct > 29.0 && diff.p99_delta_pct < 31.0
+
+    let txt = format_baseline_text(base, cur, diff)
+    assert txt.contains("Baseline comparison:") && txt.contains("-20.00%") && txt.contains("+30.00%")
+
+    let reg_fails = evaluate_baseline_gates(diff, 10.0, 15.0)
+    assert reg_fails.len() == 2u64
+    assert evaluate_baseline_gates(diff, 25.0, 35.0).is_empty()
+}
