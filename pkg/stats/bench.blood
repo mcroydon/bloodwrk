@@ -1,0 +1,13 @@
+/// Microbenchmarks for `pkg/stats` (`blood bench`).
+namespace stats
+
+/// Benchmarks `HdrHistogram.record` latency across varied microsecond values.
+pub fn bench_hdr_record(mut b: std.perf.Bencher) -> u64 {
+    let h = HdrHistogram.new()
+    let v: u64 = 17u64
+    while b.step() {
+        h.record(v)
+        v = (v * 1103515245u64 + 12345u64) & 65535u64
+    }
+    h.count()
+}

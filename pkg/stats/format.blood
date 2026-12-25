@@ -1,0 +1,95 @@
+/// Formatting helpers for durations, rates, sparklines, and horizontal bar charts (`caps: []`).
+namespace stats
+
+/// Formats a microsecond duration compactly (`42 us`, `1.28 ms`, `2.45 s`).
+pub fn format_us(us: u64) -> str {
+    if us < 1000u64 {
+        "${us} us"
+    } else if us < 1_000_000u64 {
+        let whole = us / 1000u64
+        let frac = (us % 1000u64) / 10u64
+        if frac < 10u64 {
+            "${whole}.0${frac} ms"
+        } else {
+            "${whole}.${frac} ms"
+        }
+    } else {
+        let whole = us / 1_000_000u64
+        let frac = (us % 1_000_000u64) / 10_000u64
+        if frac < 10u64 {
+            "${whole}.0${frac} s"
+        } else {
+            "${whole}.${frac} s"
+        }
+    }
+}
+
+/// Formats a floating-point value with 2 decimal places (non-negative).
+pub fn format_f64_2(v: f64) -> str {
+    let clamped = if v < 0.0 { 0.0 } else { v }
+    let scaled = (clamped * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    if frac < 10u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+/// Formats bytes/sec into human-readable `B/s`, `KiB/s`, `MiB/s`, or `GiB/s`.
+pub fn format_bytes_rate(bytes_per_sec: f64) -> str {
+    if bytes_per_sec >= 1_073_741_824.0 {
+        "${format_f64_2(bytes_per_sec / 1_073_741_824.0)} GiB/s"
+    } else if bytes_per_sec >= 1_048_576.0 {
+        "${format_f64_2(bytes_per_sec / 1_048_576.0)} MiB/s"
+    } else if bytes_per_sec >= 1024.0 {
+        "${format_f64_2(bytes_per_sec / 1024.0)} KiB/s"
+    } else {
+        "${format_f64_2(bytes_per_sec)} B/s"
+    }
+}
+
+/// Renders a horizontal Unicode block bar of `count / max_count` scaled to `width` cells.
+pub fn render_bar(count: u64, max_count: u64, width: u64) -> str {
+    if width == 0u64 || max_count == 0u64 || count == 0u64 {
+        return ""
+    }
+    let filled = (count * width) / max_count
+    let cells = if filled == 0u64 { 1u64 } else if filled > width { width } else { filled }
+    let out = std.bytes.Bytes.with_capacity(cells * 3u64)
+    for _ in 0u64..cells {
+        out.push_str("■")
+    }
+    out.to_str() ?? ""
+}
+
+/// Renders a compact 8-level Unicode sparkline (`▁▂▃▄▅▆▇█`) from the trailing `width` samples.
+pub fn render_sparkline(samples: Vec<u64>, width: u64) -> str {
+    if samples.is_empty() || width == 0u64 {
+        return ""
+    }
+    let start = if samples.len() > width { samples.len() - width } else { 0u64 }
+    let max_v: u64 = 1u64
+    for i in start..samples.len() {
+        if samples[i] > max_v {
+            max_v = samples[i]
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity((samples.len() - start) * 3u64)
+    for i in start..samples.len() {
+        let lvl = (samples[i] * 7u64) / max_v
+        let glyph = match lvl {
+            0u64 => "▁"
+            1u64 => "▂"
+            2u64 => "▃"
+            3u64 => "▄"
+            4u64 => "▅"
+            5u64 => "▆"
+            6u64 => "▇"
+            _ => "█"
+        }
+        out.push_str(glyph)
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,643 @@
+/// Pure sans-I/O (`caps: []`, zero `unsafe`) zero-allocation HTTP/1.1 client codec for `bloodwrk`.
+///
+/// Purpose-built for maximum client-side throughput:
+/// - Pre-serializes request wire bytes once (reused across millions of `send_from` calls).
+/// - Zero-allocation `Copy` response head parser (`parse_response_head`).
+/// - Zero-copy incremental `ChunkSkipper` that decodes and discards chunked bodies in O(1) RAM.
+/// - Zero runtime traps on arbitrary/hostile wire bytes (guarded bounds & checked arithmetic).
+namespace h1client
+
+pub const VERSION: str = "0.1.0"
+pub const MAX_RESP_HEAD_BYTES: u64 = 65_536u64
+pub const MAX_CHUNK_SIZE: u64 = 1_125_899_906_842_624u64 // 1 PiB cap (prevents u64 overflow)
+
+/// Owned header key/value pair for pre-run request construction.
+@derive(Eq, Show)
+pub struct HeaderKV {
+    pub name: str
+    pub value: str
+}
+
+/// Request building validation error.
+@derive(Eq, Show)
+pub struct BuildError {
+    pub message: str
+}
+
+/// RFC 9112 §6.3 response body framing determined from status + headers.
+@derive(Eq, Show, Copy)
+pub enum RespFraming {
+    None
+    Fixed { len: u64 }
+    Chunked
+    UntilEof
+}
+
+/// Zero-allocation parsed HTTP/1.1 response head metadata.
+@derive(Eq, Show, Copy)
+pub struct RespHeadMeta {
+    pub status: u16
+    pub framing: RespFraming
+    pub keep_alive: bool
+    pub is_interim: bool
+    pub head_len: u64
+}
+
+/// Result of attempting to parse an HTTP/1.1 response head from a buffer prefix.
+@derive(Eq, Show, Copy)
+pub enum RespHeadParse {
+    Complete { meta: RespHeadMeta }
+    Incomplete
+    Error
+}
+
+/// Result of one incremental `ChunkSkipper.advance` call.
+@derive(Eq, Show, Copy)
+pub enum ChunkStep {
+    NeedMore { consumed: u64 }
+    Done { consumed: u64 }
+    Error
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn eq_icase(a: [u8], b: str) -> bool {
+    let bb = std.bytes.of_str(b)
+    if a.len() != bb.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_lower(a[i]) != ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn has_ctl_or_crlf(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 0u8 || c == '\r' || c == '\n' || (c < 0x20u8 && c != '\t') || c == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_token(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.is_empty() {
+        return false
+    }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*'
+            || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u64_strict(b: [u8]) -> Option<u64> {
+    if b.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn header_contains_token(val: [u8], needle: str) -> bool {
+    let n = val.len()
+    loop (pos: u64 = 0u64) {
+        if pos >= n {
+            break false
+        }
+        let comma = loop (i: u64 = pos) {
+            if i >= n || val[i] == ',' { break i }
+            continue(i + 1u64)
+        }
+        let start = loop (i: u64 = pos) {
+            if i >= comma || !is_ows(val[i]) { break i }
+            continue(i + 1u64)
+        }
+        let end = loop (i: u64 = comma) {
+            if i <= start || !is_ows(val[i - 1u64]) { break i }
+            continue(i - 1u64)
+        }
+        if end > start && eq_icase(val[start..end], needle) {
+            break true
+        }
+        if comma >= n {
+            break false
+        }
+        continue(comma + 1u64)
+    }
+}
+
+/// Pre-serializes a single HTTP/1.1 request wire buffer (`METHOD TARGET HTTP/1.1\r\n...`) once before load generation.
+pub fn build_request_bytes(
+    method: str,
+    target: str,
+    host_header: str,
+    headers: Vec<HeaderKV>,
+    body: [u8],
+    keep_alive: bool,
+) -> std.bytes.Bytes fails { BuildError } {
+    if !is_valid_token(method) {
+        fail BuildError { message: "invalid HTTP method: $method" }
+    }
+    if target.is_empty() || has_ctl_or_crlf(target) || target.contains(" ") {
+        fail BuildError { message: "invalid HTTP request target: $target" }
+    }
+    if host_header.is_empty() || has_ctl_or_crlf(host_header) {
+        fail BuildError { message: "invalid Host header: $host_header" }
+    }
+
+    let has_host = false
+    let has_ua = false
+    let has_conn = false
+    let has_cl = false
+    for i in 0u64..headers.len() {
+        let h = headers[i]
+        if !is_valid_token(h.name) {
+            fail BuildError { message: "invalid header name: ${h.name}" }
+        }
+        if has_ctl_or_crlf(h.value) {
+            fail BuildError { message: "invalid header value for ${h.name}" }
+        }
+        let nb = std.bytes.of_str(h.name)
+        if eq_icase(nb, "host") { has_host = true }
+        if eq_icase(nb, "user-agent") { has_ua = true }
+        if eq_icase(nb, "connection") { has_conn = true }
+        if eq_icase(nb, "content-length") { has_cl = true }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    out.push_str(method)
+    out.push_byte(' ')
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\n")
+    if !has_host {
+        out.push_str("Host: ")
+        out.push_str(host_header)
+        out.push_str("\r\n")
+    }
+    if !has_ua {
+        out.push_str("User-Agent: bloodwrk/0.1.0\r\n")
+    }
+    for i in 0u64..headers.len() {
+        let h = headers[i]
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    if !has_cl && !body.is_empty() {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    if !has_conn {
+        if keep_alive {
+            out.push_str("Connection: keep-alive\r\n")
+        } else {
+            out.push_str("Connection: close\r\n")
+        }
+    }
+    out.push_str("\r\n")
+    if !body.is_empty() {
+        out.push_bytes(body)
+    }
+    out
+}
+
+/// Repeats `single_req` `pipeline_depth` times into one contiguous wire buffer for pipelined `send_from`.
+pub fn build_pipelined_bytes(single_req: [u8], pipeline_depth: u32) -> std.bytes.Bytes {
+    let depth = if pipeline_depth == 0u32 { 1u32 } else { pipeline_depth }
+    let out = std.bytes.Bytes.with_capacity(single_req.len() * depth.to_u64())
+    for _ in 0u32..depth {
+        out.push_bytes(single_req)
+    }
+    out
+}
+
+/// Zero-allocation incremental HTTP/1.1 response head parser (`RFC 9112 §4 & §6.3`).
+pub fn parse_response_head(buf: [u8], is_head_req: bool) -> RespHeadParse {
+    let n = buf.len()
+    if n == 0u64 {
+        return .Incomplete
+    }
+    // Find end of status line (`\r\n`).
+    let scan_lim = if n > MAX_RESP_HEAD_BYTES { MAX_RESP_HEAD_BYTES } else { n }
+    let line_end: u64 = loop (i: u64 = 0u64) {
+        if i >= scan_lim {
+            break scan_lim
+        }
+        let c = buf[i]
+        if c == '\r' {
+            if i + 1u64 >= n {
+                return .Incomplete
+            }
+            if buf[i + 1u64] != '\n' {
+                return .Error
+            }
+            break i
+        }
+        if c == '\n' {
+            return .Error
+        }
+        continue(i + 1u64)
+    }
+    if line_end == scan_lim {
+        return if n >= MAX_RESP_HEAD_BYTES { .Error } else { .Incomplete }
+    }
+
+    // Status line must start with `HTTP/1.0 ` or `HTTP/1.1 ` followed by 3 status digits.
+    if line_end < 12u64 {
+        return .Error
+    }
+    if buf[0] != 'H' || buf[1] != 'T' || buf[2] != 'T' || buf[3] != 'P'
+        || buf[4] != '/' || buf[5] != '1' || buf[6] != '.' || buf[8] != ' '
+    {
+        return .Error
+    }
+    let is_http11 = if buf[7] == '1' {
+        true
+    } else if buf[7] == '0' {
+        false
+    } else {
+        return .Error
+    }
+    let d0 = buf[9]
+    let d1 = buf[10]
+    let d2 = buf[11]
+    if d0 < '1' || d0 > '5' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+        return .Error
+    }
+    if line_end > 12u64 && buf[12] != ' ' {
+        return .Error
+    }
+    let status: u16 = ((d0 - '0').to_u16() * 100u16) + ((d1 - '0').to_u16() * 10u16) + (d2 - '0').to_u16()
+
+    // Scan headers in a single zero-alloc pass.
+    let has_cl = false
+    let cl_val: u64 = 0u64
+    let has_chunked = false
+    let conn_close = false
+    let conn_ka = false
+
+    let head_end: u64 = loop (pos: u64 = line_end + 2u64) {
+        if pos >= n {
+            return if n >= MAX_RESP_HEAD_BYTES { .Error } else { .Incomplete }
+        }
+        if pos >= MAX_RESP_HEAD_BYTES {
+            return .Error
+        }
+        // Empty line (`\r\n`) terminates headers.
+        if buf[pos] == '\r' {
+            if pos + 1u64 >= n {
+                return .Incomplete
+            }
+            if buf[pos + 1u64] != '\n' {
+                return .Error
+            }
+            break pos + 2u64
+        }
+        if buf[pos] == '\n' {
+            return .Error
+        }
+
+        // Find colon and CRLF on this header line.
+        let colon: u64 = 0u64
+        let found_colon = false
+        let eol: u64 = loop (j: u64 = pos) {
+            if j >= scan_lim {
+                break scan_lim
+            }
+            let c = buf[j]
+            if c == ':' && !found_colon {
+                colon = j
+                found_colon = true
+            } else if c == '\r' {
+                if j + 1u64 >= n {
+                    return .Incomplete
+                }
+                if buf[j + 1u64] != '\n' {
+                    return .Error
+                }
+                break j
+            } else if c == '\n' {
+                return .Error
+            }
+            continue(j + 1u64)
+        }
+        if eol == scan_lim {
+            return if n >= MAX_RESP_HEAD_BYTES { .Error } else { .Incomplete }
+        }
+        if !found_colon || colon == pos {
+            return .Error
+        }
+
+        let name = buf[pos..colon]
+        let nlen = name.len()
+        let first = ascii_lower(name[0])
+
+        // Trim OWS around value only for the 3 headers we inspect.
+        if (nlen == 14u64 && first == 'c')
+            || (nlen == 17u64 && first == 't')
+            || (nlen == 10u64 && first == 'c')
+        {
+            let vs = loop (k: u64 = colon + 1u64) {
+                if k >= eol || !is_ows(buf[k]) { break k }
+                continue(k + 1u64)
+            }
+            let ve = loop (k: u64 = eol) {
+                if k <= vs || !is_ows(buf[k - 1u64]) { break k }
+                continue(k - 1u64)
+            }
+            let val = buf[vs..ve]
+            if nlen == 14u64 && eq_icase(name, "content-length") {
+                if has_chunked {
+                    return .Error
+                }
+                match parse_u64_strict(val) {
+                    .Some(v) => {
+                        if has_cl && cl_val != v {
+                            return .Error
+                        }
+                        has_cl = true
+                        cl_val = v
+                    }
+                    .None => return .Error
+                }
+            } else if nlen == 17u64 && eq_icase(name, "transfer-encoding") {
+                if has_cl {
+                    return .Error
+                }
+                if header_contains_token(val, "chunked") {
+                    has_chunked = true
+                } else {
+                    return .Error
+                }
+            } else if nlen == 10u64 && eq_icase(name, "connection") {
+                if header_contains_token(val, "close") {
+                    conn_close = true
+                }
+                if header_contains_token(val, "keep-alive") {
+                    conn_ka = true
+                }
+            }
+        }
+        continue(eol + 2u64)
+    }
+
+    let is_interim = status >= 100u16 && status <= 199u16 && status != 101u16
+    let framing: RespFraming = if is_head_req || is_interim || status == 204u16 || status == 304u16 || status == 101u16 {
+        .None
+    } else if has_chunked {
+        .Chunked
+    } else if has_cl {
+        .Fixed { len: cl_val }
+    } else {
+        .UntilEof
+    }
+
+    let keep_alive = if framing == .UntilEof || status == 101u16 {
+        false
+    } else if conn_close {
+        false
+    } else if is_http11 {
+        true
+    } else {
+        conn_ka
+    }
+
+    .Complete {
+        meta: RespHeadMeta {
+            status,
+            framing,
+            keep_alive,
+            is_interim,
+            head_len: head_end,
+        }
+    }
+}
+
+@derive(Eq, Show, Copy)
+priv enum ChunkState {
+    SizeLine
+    Data { remaining: u64 }
+    DataCr
+    DataLf
+    Trailers
+    Done
+}
+
+/// Zero-copy incremental HTTP/1.1 chunked body skipper (`Copy`, O(1) memory, zero allocations).
+@derive(Eq, Show, Copy)
+pub struct ChunkSkipper {
+    state: ChunkState
+    line_bytes: u64
+}
+
+pub fn ChunkSkipper.new() -> ChunkSkipper {
+    ChunkSkipper { state: .SizeLine, line_bytes: 0u64 }
+}
+
+priv fn hex_val(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' {
+        .Some((c - '0').to_u64())
+    } else if c >= 'a' && c <= 'f' {
+        .Some((c - 'a').to_u64() + 10u64)
+    } else if c >= 'A' && c <= 'F' {
+        .Some((c - 'A').to_u64() + 10u64)
+    } else {
+        .None
+    }
+}
+
+/// Advances the chunked decoder over `buf`, returning how many bytes were consumed.
+pub fn ChunkSkipper.advance(mut dec: ChunkSkipper, buf: [u8]) -> ChunkStep {
+    let n = buf.len()
+    let pos: u64 = 0u64
+    loop {
+        match dec.state {
+            .Done => return .Done { consumed: pos }
+            .Data { remaining } => {
+                if pos >= n {
+                    return .NeedMore { consumed: pos }
+                }
+                let avail = n - pos
+                let take = if avail < remaining { avail } else { remaining }
+                pos = pos + take
+                let left = remaining - take
+                if left == 0u64 {
+                    dec.state = .DataCr
+                } else {
+                    dec.state = .Data { remaining: left }
+                    return .NeedMore { consumed: pos }
+                }
+            }
+            .DataCr => {
+                if pos >= n {
+                    return .NeedMore { consumed: pos }
+                }
+                if buf[pos] != '\r' {
+                    return .Error
+                }
+                pos = pos + 1u64
+                dec.state = .DataLf
+            }
+            .DataLf => {
+                if pos >= n {
+                    return .NeedMore { consumed: pos }
+                }
+                if buf[pos] != '\n' {
+                    return .Error
+                }
+                pos = pos + 1u64
+                dec.state = .SizeLine
+                dec.line_bytes = 0u64
+            }
+            .SizeLine => {
+                if pos >= n {
+                    return .NeedMore { consumed: pos }
+                }
+                // Find CRLF for size line.
+                let eol: u64 = loop (j: u64 = pos) {
+                    if j >= n {
+                        break n
+                    }
+                    if j - pos > 4096u64 {
+                        return .Error
+                    }
+                    if buf[j] == '\r' {
+                        if j + 1u64 >= n {
+                            return .NeedMore { consumed: pos }
+                        }
+                        if buf[j + 1u64] != '\n' {
+                            return .Error
+                        }
+                        break j
+                    }
+                    if buf[j] == '\n' {
+                        return .Error
+                    }
+                    continue(j + 1u64)
+                }
+                if eol == n {
+                    if n - pos > 4096u64 {
+                        return .Error
+                    }
+                    return .NeedMore { consumed: pos }
+                }
+                // Parse hex chunk-size up to optional `;chunk-ext` or OWS.
+                let size_val: u64 = 0u64
+                let digits: u64 = 0u64
+                let k: u64 = pos
+                while k < eol {
+                    match hex_val(buf[k]) {
+                        .Some(d) => {
+                            if size_val > (MAX_CHUNK_SIZE - d) / 16u64 {
+                                return .Error
+                            }
+                            size_val = size_val * 16u64 + d
+                            digits = digits + 1u64
+                            k = k + 1u64
+                        }
+                        .None => break
+                    }
+                }
+                if digits == 0u64 {
+                    return .Error
+                }
+                // After hex digits, only OWS or `;` chunk-ext allowed before CRLF.
+                while k < eol && is_ows(buf[k]) {
+                    k = k + 1u64
+                }
+                if k < eol && buf[k] != ';' {
+                    return .Error
+                }
+                pos = eol + 2u64
+                if size_val == 0u64 {
+                    dec.state = .Trailers
+                    dec.line_bytes = 0u64
+                } else {
+                    dec.state = .Data { remaining: size_val }
+                }
+            }
+            .Trailers => {
+                if pos >= n {
+                    return .NeedMore { consumed: pos }
+                }
+                if buf[pos] == '\r' {
+                    if pos + 1u64 >= n {
+                        return .NeedMore { consumed: pos }
+                    }
+                    if buf[pos + 1u64] != '\n' {
+                        return .Error
+                    }
+                    pos = pos + 2u64
+                    dec.state = .Done
+                    return .Done { consumed: pos }
+                }
+                if buf[pos] == '\n' {
+                    return .Error
+                }
+                // Skip one trailer header line up to CRLF.
+                let eol: u64 = loop (j: u64 = pos) {
+                    if j >= n {
+                        break n
+                    }
+                    if dec.line_bytes + (j - pos) > MAX_RESP_HEAD_BYTES {
+                        return .Error
+                    }
+                    if buf[j] == '\r' {
+                        if j + 1u64 >= n {
+                            return .NeedMore { consumed: pos }
+                        }
+                        if buf[j + 1u64] != '\n' {
+                            return .Error
+                        }
+                        break j
+                    }
+                    if buf[j] == '\n' {
+                        return .Error
+                    }
+                    continue(j + 1u64)
+                }
+                if eol == n {
+                    if dec.line_bytes + (n - pos) > MAX_RESP_HEAD_BYTES {
+                        return .Error
+                    }
+                    return .NeedMore { consumed: pos }
+                }
+                dec.line_bytes = dec.line_bytes + (eol + 2u64 - pos)
+                pos = eol + 2u64
+            }
+        }
+    }
+}

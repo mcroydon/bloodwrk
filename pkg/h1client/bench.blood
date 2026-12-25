@@ -1,0 +1,31 @@
+/// Microbenchmarks for `pkg/h1client` (`blood bench`).
+namespace h1client
+
+/// Benchmarks zero-alloc HTTP/1.1 200 OK response head parsing.
+pub fn bench_parse_response_head(mut b: std.perf.Bencher) -> u64 {
+    let raw = std.bytes.of_str(
+        "HTTP/1.1 200 OK\r\nServer: bloodbal\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nVia: 1.1 bloodbal\r\nConnection: keep-alive\r\n\r\nhello world"
+    )
+    let acc: u64 = 0u64
+    while b.step() {
+        match parse_response_head(raw, false) {
+            .Complete { meta } => acc = acc.wrapping_add(meta.head_len)
+            _ => ()
+        }
+    }
+    acc
+}
+
+/// Benchmarks zero-copy `ChunkSkipper` over a two-chunk response body.
+pub fn bench_chunk_skip(mut b: std.perf.Bencher) -> u64 {
+    let wire = std.bytes.of_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    let acc: u64 = 0u64
+    while b.step() {
+        let dec = ChunkSkipper.new()
+        match dec.advance(wire) {
+            .Done { consumed } => acc = acc.wrapping_add(consumed)
+            _ => ()
+        }
+    }
+    acc
+}

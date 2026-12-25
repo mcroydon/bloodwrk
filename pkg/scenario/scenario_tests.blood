@@ -1,0 +1,46 @@
+/// Unit tests for `pkg/scenario` (`caps: []`).
+namespace scenario
+
+test "parse_duration_ms handles ms, s, m, h, bare seconds, and rejects invalid" {
+    assert parse_duration_ms("500ms")? == 500u64
+    assert parse_duration_ms("10s")? == 10_000u64
+    assert parse_duration_ms("2m")? == 120_000u64
+    assert parse_duration_ms("1h")? == 3_600_000u64
+    assert parse_duration_ms("5")? == 5_000u64
+    assert (try parse_duration_ms("abc")).is_err()
+    assert (try parse_duration_ms("")).is_err()
+}
+
+test "parse_target_url parses IPv4, hostname, IPv6, query, and rejects https://" {
+    let a = parse_target_url("http://127.0.0.1:8080/api/items?limit=10#frag")?
+    assert a.host == "127.0.0.1"
+    assert a.port == 8080u16
+    assert a.host_header == "127.0.0.1:8080"
+    assert a.target_path == "/api/items?limit=10"
+
+    let b = parse_target_url("http://localhost")?
+    assert b.host == "localhost"
+    assert b.port == 80u16
+    assert b.target_path == "/"
+
+    let c = parse_target_url("http://[::1]:9000/ok")?
+    assert c.host == "::1"
+    assert c.port == 9000u16
+    assert c.host_header == "[::1]:9000"
+    assert c.target_path == "/ok"
+
+    let https_res = try parse_target_url("https://example.com/")
+    assert https_res.is_err()
+}
+
+test "parse_header_arg and evaluate_thresholds enforce CI budgets" {
+    let (k, v) = parse_header_arg("X-Test: hello:world")?
+    assert k == "X-Test"
+    assert v == "hello:world"
+    assert (try parse_header_arg("NoColon")).is_err()
+
+    let th = CiThresholds { max_p99_us: 1000u64, min_rps: 50_000.0, max_error_rate_pct: 1.0 }
+    assert evaluate_thresholds(th, 80_000.0, 450u64, 0.0).is_empty()
+    let fails = evaluate_thresholds(th, 10_000.0, 2500u64, 2.5)
+    assert fails.len() == 3u64
+}

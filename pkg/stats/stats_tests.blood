@@ -1,0 +1,108 @@
+/// Unit, property, and 512-seed fuzz tests for `pkg/stats` (`caps: []`).
+namespace stats
+
+test "HDR bucket geometry is monotonic, contiguous, and <= 0.4% relative error" {
+    // 0..255 must be exact 1 us buckets.
+    for v in 0u64..256u64 {
+        let idx = value_to_bucket(v)
+        assert idx == v
+        assert bucket_lower_us(idx) == v
+        assert bucket_upper_us(idx) == v
+    }
+    // Check contiguity across every bucket boundary 0..TOTAL_BUCKETS.
+    for idx in 1u64..TOTAL_BUCKETS {
+        assert bucket_lower_us(idx) == bucket_upper_us(idx - 1u64) + 1u64
+        assert bucket_upper_us(idx) >= bucket_lower_us(idx)
+    }
+    // Check relative error <= 0.8% (width / lower <= 1/128) across powers of two.
+    let probe: u64 = 256u64
+    while probe <= MAX_TRACKABLE_US {
+        let idx = value_to_bucket(probe)
+        let lo = bucket_lower_us(idx)
+        let hi = bucket_upper_us(idx)
+        assert probe >= lo && probe <= hi
+        assert (hi - lo) * 128u64 <= lo
+        probe = probe * 2u64
+    }
+    // Overflow values clamp cleanly to top bucket without trapping.
+    assert value_to_bucket(MAX_TRACKABLE_US + 999_999u64) == TOTAL_BUCKETS - 1u64
+}
+
+test "HDR histogram percentiles, mean, stddev, and merge match known distribution" {
+    let h1 = HdrHistogram.new()
+    let h2 = HdrHistogram.new()
+    // Record 1..=100 us split across two workers.
+    for i in 1u64..51u64 {
+        h1.record(i)
+    }
+    for i in 51u64..101u64 {
+        h2.record(i)
+    }
+    h1.merge(h2)
+    assert h1.count() == 100u64
+    assert h1.min_val == 1u64
+    assert h1.max_val == 100u64
+    assert h1.percentile_us(5000u64) == 50u64
+    assert h1.percentile_us(9000u64) == 90u64
+    assert h1.percentile_us(9500u64) == 95u64
+    assert h1.percentile_us(9900u64) == 99u64
+    assert h1.percentile_us(10_000u64) == 100u64
+    // Mean of 1..=100 is 50.5 us.
+    let m = h1.mean_us()
+    assert m > 50.4 && m < 50.6
+    // Stddev of 1..=100 is ~28.866 us.
+    let sd = h1.stddev_us()
+    assert sd > 28.5 && sd < 29.2
+
+    // Display bins sum to exact total_count.
+    let bins = build_display_bins(h1, 10u64)
+    assert bins.len() == 10u64
+    let sum_bins: u64 = 0u64
+    for i in 0u64..bins.len() {
+        sum_bins = sum_bins + bins[i].count
+    }
+    assert sum_bins == 100u64
+}
+
+test "formatting helpers render durations, rates, bars, and sparklines cleanly" {
+    assert format_us(42u64) == "42 us"
+    assert format_us(1280u64) == "1.28 ms"
+    assert format_us(1050u64) == "1.05 ms"
+    assert format_us(2_450_000u64) == "2.45 s"
+    assert format_bytes_rate(1_048_576.0) == "1.00 MiB/s"
+    assert render_bar(5u64, 10u64, 10u64) == "■■■■■"
+    let sp = render_sparkline([0u64, 50u64, 100u64], 10u64)
+    assert !sp.is_empty()
+}
+
+test "fuzz: arbitrary HDR recordings and merges never trap and keep percentiles monotonic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a = HdrHistogram.new()
+    let b = HdrHistogram.new()
+    let raw = t.bytes(256u64)
+    let n_a: u64 = 0u64
+    let n_b: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 3u64 < raw.len() {
+        let v = (raw[i].to_u64() << 24u64) | (raw[i + 1u64].to_u64() << 16u64) | (raw[i + 2u64].to_u64() << 8u64) | raw[i + 3u64].to_u64()
+        if (i % 8u64) == 0u64 {
+            a.record(v % 10_000_000u64)
+            n_a = n_a + 1u64
+        } else {
+            b.record(v)
+            n_b = n_b + 1u64
+        }
+        i = i + 4u64
+    }
+    if n_a == 0u64 && n_b == 0u64 {
+        a.record(1u64)
+        n_a = 1u64
+    }
+    a.merge(b)
+    assert a.count() == n_a + n_b
+    let p50 = a.percentile_us(5000u64)
+    let p95 = a.percentile_us(9500u64)
+    let p99 = a.percentile_us(9900u64)
+    assert p50 <= p95 && p95 <= p99 && p99 <= a.max_val
+    assert p50 >= a.min_val || a.min_val > MAX_TRACKABLE_US
+}

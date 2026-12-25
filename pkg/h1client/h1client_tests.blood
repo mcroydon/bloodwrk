@@ -1,0 +1,122 @@
+/// Unit & 512-seed fuzz tests for `pkg/h1client` (`caps: []`).
+namespace h1client
+
+test "build_request_bytes serializes canonical HTTP/1.1 requests and rejects CRLF injection" {
+    let hdrs: Vec<HeaderKV> = [HeaderKV { name: "Accept", value: "application/json" }]
+    let req = build_request_bytes("POST", "/api/v1/items?x=1", "127.0.0.1:8080", hdrs, std.bytes.of_str("{\"a\":1}"), true)?
+    let txt = req.to_str() ?? ""
+    assert txt.starts_with("POST /api/v1/items?x=1 HTTP/1.1\r\n")
+    assert txt.contains("Host: 127.0.0.1:8080\r\n")
+    assert txt.contains("Accept: application/json\r\n")
+    assert txt.contains("Content-Length: 7\r\n")
+    assert txt.contains("Connection: keep-alive\r\n\r\n{\"a\":1}")
+
+    // Pipeline batch repeats exact request bytes K times.
+    let pipe3 = build_pipelined_bytes(req.view_of(), 3u32)
+    assert pipe3.len() == req.len() * 3u64
+
+    // Reject CRLF injection in target or header value.
+    let bad_t = try build_request_bytes("GET", "/ok\r\nEvil: 1", "a", [], std.bytes.of_str(""), true)
+    assert bad_t.is_err()
+    let bad_h = try build_request_bytes("GET", "/ok", "a", [HeaderKV { name: "X-A", value: "1\r\nX-B: 2" }], std.bytes.of_str(""), true)
+    assert bad_h.is_err()
+}
+
+test "parse_response_head handles CL, chunked, HEAD/204/304, HTTP/1.0, and strict prefixes" {
+    let raw_cl = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\nhello world")
+    match parse_response_head(raw_cl, false) {
+        .Complete { meta } => {
+            assert meta.status == 200u16
+            assert meta.framing == .Fixed { len: 11u64 }
+            assert meta.keep_alive
+            assert !meta.is_interim
+            assert meta.head_len == raw_cl.len() - 11u64
+        }
+        _ => assert false
+    }
+    // Every strict prefix before end-of-headers must return Incomplete.
+    let head_len = raw_cl.len() - 11u64
+    for i in 0u64..head_len {
+        assert parse_response_head(raw_cl[0..i], false) == .Incomplete
+    }
+
+    // HEAD response with Content-Length must have Framing.None.
+    match parse_response_head(raw_cl, true) {
+        .Complete { meta } => assert meta.framing == .None
+        _ => assert false
+    }
+
+    // 204 No Content & 103 Early Hints
+    let raw_204 = std.bytes.of_str("HTTP/1.1 204 No Content\r\n\r\n")
+    match parse_response_head(raw_204, false) {
+        .Complete { meta } => {
+            assert meta.status == 204u16
+            assert meta.framing == .None
+            assert meta.keep_alive
+        }
+        _ => assert false
+    }
+    let raw_103 = std.bytes.of_str("HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n")
+    match parse_response_head(raw_103, false) {
+        .Complete { meta } => {
+            assert meta.status == 103u16
+            assert meta.is_interim
+            assert meta.framing == .None
+        }
+        _ => assert false
+    }
+
+    // Chunked response
+    let raw_ch = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    match parse_response_head(raw_ch, false) {
+        .Complete { meta } => assert meta.framing == .Chunked && meta.keep_alive
+        _ => assert false
+    }
+
+    // Conflicting CL + TE must error.
+    let raw_bad = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n")
+    assert parse_response_head(raw_bad, false) == .Error
+}
+
+test "ChunkSkipper decodes multi-chunk + trailers including 1-byte trickle" {
+    let wire = std.bytes.of_str("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\nEXTRA")
+    let dec = ChunkSkipper.new()
+    match dec.advance(wire) {
+        .Done { consumed } => assert consumed == wire.len() - 5u64
+        _ => assert false
+    }
+
+    // 1-byte trickle feed
+    let dec2 = ChunkSkipper.new()
+    let buf = std.bytes.Bytes.new()
+    let total_consumed: u64 = 0u64
+    let finished = false
+    for i in 0u64..wire.len() {
+        buf.push_byte(wire[i])
+        match dec2.advance(buf.view_of()) {
+            .NeedMore { consumed } => {
+                if consumed > 0u64 {
+                    buf.consume(consumed)
+                    total_consumed = total_consumed + consumed
+                }
+            }
+            .Done { consumed } => {
+                total_consumed = total_consumed + consumed
+                finished = true
+                break
+            }
+            .Error => assert false
+        }
+    }
+    assert finished
+    assert total_consumed == wire.len() - 5u64
+}
+
+test "fuzz: arbitrary wire bytes never trap parse_response_head or ChunkSkipper" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(256u64)
+    let _ = parse_response_head(raw, false)
+    let _ = parse_response_head(raw, true)
+    let dec = ChunkSkipper.new()
+    let _ = dec.advance(raw)
+}

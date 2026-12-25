@@ -1,0 +1,221 @@
+/// Pure sans-I/O (`caps: []`, zero `unsafe`) target, duration, header, and CI threshold parsing for `bloodwrk`.
+namespace scenario
+
+pub const VERSION: str = "0.1.0"
+
+/// Configuration or CLI argument validation error.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+/// Parsed HTTP/1.1 target endpoint (`http://host[:port][/path[?query]]`).
+@derive(Eq, Show)
+pub struct TargetSpec {
+    pub host: str
+    pub port: u16
+    pub host_header: str
+    pub target_path: str
+}
+
+/// Optional CI pass/fail thresholds (0 / 0.0 means disabled).
+@derive(Eq, Show, Copy)
+pub struct CiThresholds {
+    pub max_p99_us: u64 = 0u64
+    pub min_rps: f64 = 0.0
+    pub max_error_rate_pct: f64 = 0.0
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Parses a human duration string (`500ms`, `10s`, `2m`, `1h`, or bare seconds `10`) into milliseconds.
+pub fn parse_duration_ms(raw: str) -> u64 fails { ConfigError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail ConfigError { message: "empty duration" }
+    }
+    if s.ends_with("ms") {
+        let num = s[0u64..(s.len() - 2u64)]
+        match parse_u64_digits(num) {
+            .Some(v) => v
+            .None => fail ConfigError { message: "invalid duration: $raw" }
+        }
+    } else if s.ends_with("s") {
+        let num = s[0u64..(s.len() - 1u64)]
+        match parse_u64_digits(num) {
+            .Some(v) => v * 1000u64
+            .None => fail ConfigError { message: "invalid duration: $raw" }
+        }
+    } else if s.ends_with("m") {
+        let num = s[0u64..(s.len() - 1u64)]
+        match parse_u64_digits(num) {
+            .Some(v) => v * 60_000u64
+            .None => fail ConfigError { message: "invalid duration: $raw" }
+        }
+    } else if s.ends_with("h") {
+        let num = s[0u64..(s.len() - 1u64)]
+        match parse_u64_digits(num) {
+            .Some(v) => v * 3_600_000u64
+            .None => fail ConfigError { message: "invalid duration: $raw" }
+        }
+    } else {
+        match parse_u64_digits(s) {
+            .Some(v) => v * 1000u64
+            .None => fail ConfigError { message: "invalid duration (expected e.g. 500ms, 10s, 2m): $raw" }
+        }
+    }
+}
+
+/// Parses a `Name: Value` CLI header argument.
+pub fn parse_header_arg(raw: str) -> (str, str) fails { ConfigError } {
+    let b = std.bytes.of_str(raw)
+    let colon: u64 = loop (i: u64 = 0u64) {
+        if i >= b.len() || b[i] == ':' { break i }
+        continue(i + 1u64)
+    }
+    if colon == 0u64 || colon >= b.len() {
+        fail ConfigError { message: "invalid -H header (expected 'Name: Value'): $raw" }
+    }
+    let name = raw[0u64..colon].trim()
+    let val = raw[(colon + 1u64)..raw.len()].trim()
+    if name.is_empty() {
+        fail ConfigError { message: "empty header name in: $raw" }
+    }
+    (name, val)
+}
+
+/// Parses an `http://host[:port][/path[?query]]` target URL (strictly cleartext HTTP/1.1).
+pub fn parse_target_url(raw: str) -> TargetSpec fails { ConfigError } {
+    let s = raw.trim()
+    if s.starts_with("https://") || s.starts_with("HTTPS://") {
+        fail ConfigError {
+            message: "bloodwrk is cleartext HTTP/1.1 only (zero crypto dependencies); use http:// or --unix-socket"
+        }
+    }
+    let rest = if s.starts_with("http://") || s.starts_with("HTTP://") {
+        s[7u64..s.len()]
+    } else {
+        fail ConfigError { message: "target URL must start with http:// (got: $raw)" }
+    }
+    if rest.is_empty() {
+        fail ConfigError { message: "missing host in URL: $raw" }
+    }
+
+    // Split authority from path/query at first `/` or `?`.
+    let rb = std.bytes.of_str(rest)
+    let path_start: u64 = loop (i: u64 = 0u64) {
+        if i >= rb.len() || rb[i] == '/' || rb[i] == '?' { break i }
+        continue(i + 1u64)
+    }
+    let authority = rest[0u64..path_start]
+    let raw_pq = if path_start >= rest.len() {
+        "/"
+    } else if rb[path_start] == '?' {
+        "/${rest[path_start..rest.len()]}"
+    } else {
+        rest[path_start..rest.len()].clone()
+    }
+    // Strip URL fragment `#...` if supplied by user.
+    let pqb = std.bytes.of_str(raw_pq)
+    let hash_pos: u64 = loop (i: u64 = 0u64) {
+        if i >= pqb.len() || pqb[i] == '#' { break i }
+        continue(i + 1u64)
+    }
+    let target_path = raw_pq[0u64..hash_pos].clone()
+
+    if authority.contains("@") {
+        fail ConfigError { message: "userinfo (@) in target URL is not supported: $raw" }
+    }
+
+    // Parse IPv6 literal `[addr]:port` or `host:port`.
+    let ab = std.bytes.of_str(authority)
+    if ab[0] == '[' {
+        let close_b: u64 = loop (i: u64 = 1u64) {
+            if i >= ab.len() || ab[i] == ']' { break i }
+            continue(i + 1u64)
+        }
+        if close_b >= ab.len() || close_b == 1u64 {
+            fail ConfigError { message: "malformed IPv6 host in URL: $raw" }
+        }
+        let host = authority[1u64..close_b].clone()
+        let port: u16 = if close_b + 1u64 == ab.len() {
+            80u16
+        } else if ab[close_b + 1u64] == ':' {
+            let ps = authority[(close_b + 2u64)..ab.len()]
+            match parse_u64_digits(ps) {
+                .Some(p) if p >= 1u64 && p <= 65535u64 => p.to_u16()
+                _ => fail ConfigError { message: "invalid port in URL: $raw" }
+            }
+        } else {
+            fail ConfigError { message: "unexpected characters after IPv6 literal in URL: $raw" }
+        }
+        TargetSpec {
+            host: move host,
+            port,
+            host_header: authority.clone(),
+            target_path: move target_path,
+        }
+    } else {
+        let colon: u64 = loop (i: u64 = 0u64) {
+            if i >= ab.len() || ab[i] == ':' { break i }
+            continue(i + 1u64)
+        }
+        if colon == 0u64 {
+            fail ConfigError { message: "missing host in URL: $raw" }
+        }
+        let host = authority[0u64..colon].clone()
+        let port: u16 = if colon >= ab.len() {
+            80u16
+        } else {
+            let ps = authority[(colon + 1u64)..ab.len()]
+            match parse_u64_digits(ps) {
+                .Some(p) if p >= 1u64 && p <= 65535u64 => p.to_u16()
+                _ => fail ConfigError { message: "invalid port in URL: $raw" }
+            }
+        }
+        TargetSpec {
+            host: move host,
+            port,
+            host_header: authority.clone(),
+            target_path: move target_path,
+        }
+    }
+}
+
+/// Evaluates CI pass/fail thresholds against observed metrics, returning failure reasons (empty = PASS).
+pub fn evaluate_thresholds(
+    thresholds: CiThresholds,
+    rps: f64,
+    p99_us: u64,
+    error_rate_pct: f64,
+) -> Vec<str> {
+    let failures: Vec<str> = []
+    if thresholds.max_p99_us > 0u64 && p99_us > thresholds.max_p99_us {
+        failures.push("p99 latency ${p99_us}us exceeded --max-p99 budget ${thresholds.max_p99_us}us")
+    }
+    if thresholds.min_rps > 0.0 && rps < thresholds.min_rps {
+        failures.push("throughput below --min-rps threshold")
+    }
+    if thresholds.max_error_rate_pct > 0.0 && error_rate_pct > thresholds.max_error_rate_pct {
+        failures.push("error rate exceeded --max-error-rate threshold")
+    }
+    failures
+}
