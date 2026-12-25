@@ -40,6 +40,8 @@ pub struct RunPlan {
     pub max_requests: u64
     pub warmup_ms: u64
     pub timeout_ms: u64
+    pub rate_rps: f64 = 0.0
+    pub latency_correction: bool = false
 }
 
 /// Lock-free atomic progress counters shared between workers and the live TUI / progress reporter.
@@ -162,6 +164,7 @@ pub fn RunSummary.merge(mut dst: RunSummary, src: RunSummary) {
 priv enum SlotPhase {
     Closed
     Connecting
+    Idle
     Sending
     ReadingHead
     ReadingBody
@@ -183,6 +186,7 @@ priv struct ConnSlot {
     tx_use_batch: bool
     in_flight: u32
     interim_count: u8
+    sched_start_ns: u64
     req_start_ns: u64
     deadline_ns: u64
     resp_keep_alive: bool
@@ -201,6 +205,7 @@ priv fn ConnSlot.empty() -> ConnSlot {
         tx_use_batch: false,
         in_flight: 0u32,
         interim_count: 0u8,
+        sched_start_ns: 0u64,
         req_start_ns: 0u64,
         deadline_ns: 0u64,
         resp_keep_alive: true,
@@ -364,6 +369,7 @@ priv fn record_status(mut sum: RunSummary, mut delta: WorkerDelta, status: u16, 
 }
 
 /// Sends the next request (or pipeline batch of `pipeline` requests) on an open connected slot.
+/// When `pacer.enabled`, transitions the slot to `.Idle` if the next virtual arrival is in the future.
 priv fn start_next_request(
     mut poll: std.sys.Poller,
     mut slot: ConnSlot,
@@ -372,6 +378,7 @@ priv fn start_next_request(
     wire_batch: std.bytes.Bytes,
     pipeline: u32,
     timeout_ns: u64,
+    mut pacer: stats.RatePacer,
     mut sum: RunSummary,
     mut delta: WorkerDelta,
     live: LiveCounters,
@@ -379,11 +386,22 @@ priv fn start_next_request(
     mut quota_left: u64,
     use_quota: bool,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if use_quota && quota_left == 0u64 {
+        return false
+    }
+    let now_ns = std.sys.Clock.now()
+    let sched_ns = match pacer.try_take(now_ns) {
+        .Some(s) => s
+        .None => {
+            slot.phase = .Idle
+            slot.deadline_ns = 0u64
+            slot.interest = sync_interest(mut poll, slot.fd, slot_idx, slot.interest, INTEREST_R)
+            return true
+        }
+    }
+
     let p64 = pipeline.to_u64()
     let (batch, use_batch): (u32, bool) = if use_quota {
-        if quota_left == 0u64 {
-            return false
-        }
         if pipeline > 1u32 && quota_left >= p64 {
             quota_left = quota_left - p64
             (pipeline, true)
@@ -395,7 +413,7 @@ priv fn start_next_request(
         (pipeline, pipeline > 1u32)
     }
 
-    let now_ns = std.sys.Clock.now()
+    slot.sched_start_ns = sched_ns
     slot.req_start_ns = now_ns
     slot.deadline_ns = if timeout_ns > 0u64 { now_ns + timeout_ns } else { 0u64 }
     slot.tx_off = 0u64
@@ -481,6 +499,7 @@ priv fn dial_slot(
     wire_batch: std.bytes.Bytes,
     pipeline: u32,
     timeout_ns: u64,
+    mut pacer: stats.RatePacer,
     mut sum: RunSummary,
     mut delta: WorkerDelta,
     live: LiveCounters,
@@ -504,7 +523,7 @@ priv fn dial_slot(
                     if recording { sum.connects = sum.connects + 1u64 }
                     let _ = start_next_request(
                         mut poll, mut slot, slot_idx, wire_single, wire_batch, pipeline, timeout_ns,
-                        mut sum, mut delta, live, recording, mut quota_left, use_quota,
+                        mut pacer, mut sum, mut delta, live, recording, mut quota_left, use_quota,
                     )
                 }
                 .Ok(.InProgress { fd }) => {
@@ -548,7 +567,7 @@ priv fn dial_slot(
                     if recording { sum.connects = sum.connects + 1u64 }
                     let _ = start_next_request(
                         mut poll, mut slot, slot_idx, wire_single, wire_batch, pipeline, timeout_ns,
-                        mut sum, mut delta, live, recording, mut quota_left, use_quota,
+                        mut pacer, mut sum, mut delta, live, recording, mut quota_left, use_quota,
                     )
                 }
                 .Err(_) => {
@@ -573,9 +592,11 @@ priv fn process_rx_buffer(
     pipeline: u32,
     is_head_req: bool,
     want_keep_alive: bool,
+    latency_correction: bool,
     timeout_ns: u64,
     got_eof: bool,
     keep_running: bool,
+    mut pacer: stats.RatePacer,
     mut sum: RunSummary,
     mut delta: WorkerDelta,
     live: LiveCounters,
@@ -707,7 +728,7 @@ priv fn process_rx_buffer(
 
         // One HTTP response completed cleanly!
         let done_ns = std.sys.Clock.now()
-        let lat_us = if done_ns >= slot.req_start_ns { (done_ns - slot.req_start_ns) / 1000u64 } else { 0u64 }
+        let lat_us = stats.compute_latency_us(slot.sched_start_ns, slot.req_start_ns, done_ns, latency_correction)
         record_status(mut sum, mut delta, slot.resp_status, lat_us, recording)
 
         if slot.in_flight > 0u32 {
@@ -732,7 +753,7 @@ priv fn process_rx_buffer(
         // Reuse the live keep-alive socket immediately (0 kevent syscalls!).
         let sent_more = start_next_request(
             mut poll, mut slot, slot_idx, wire_single, wire_batch, pipeline, timeout_ns,
-            mut sum, mut delta, live, recording, mut quota_left, use_quota,
+            mut pacer, mut sum, mut delta, live, recording, mut quota_left, use_quota,
         )
         if !sent_more {
             close_slot(mut poll, mut slot, live)
@@ -750,6 +771,8 @@ priv fn run_worker(
     keep_alive: bool,
     pipeline: u32,
     worker_conns: u32,
+    worker_rate_rps: f64,
+    latency_correction: bool,
     record_start_ns: u64,
     end_ns: u64,
     timeout_ns: u64,
@@ -769,6 +792,12 @@ priv fn run_worker(
     let delta = WorkerDelta {}
     let quota_left = quota_init
     let init_ns = std.sys.Clock.now()
+    let pacer = if worker_rate_rps > 0.0 {
+        stats.RatePacer.new(worker_rate_rps, init_ns, pipeline)
+    } else {
+        stats.RatePacer.disabled()
+    }
+    let warmup_reset_done = init_ns >= record_start_ns
     let next_flush_ns = init_ns + SNAPSHOT_FLUSH_NS
     let next_sweep_ns = init_ns + SWEEP_INTERVAL_NS
 
@@ -781,7 +810,7 @@ priv fn run_worker(
         let sl = std.mem.replace(mut slots[i], ConnSlot.empty())
         dial_slot(
             mut poll, mut sl, i, target, wire_single, wire_batch, pipeline, timeout_ns,
-            mut sum, mut delta, live, init_rec, mut quota_left, use_quota,
+            mut pacer, mut sum, mut delta, live, init_rec, mut quota_left, use_quota,
         )
         slots[i] = move sl
     }
@@ -795,10 +824,36 @@ priv fn run_worker(
             break
         }
 
+        if !warmup_reset_done && now_ns >= record_start_ns {
+            warmup_reset_done = true
+            pacer.reset_anchor(now_ns)
+        }
+
+        // Dispatch any `.Idle` sockets whose open-loop scheduled arrival is now due.
+        let now_rec = now_ns >= record_start_ns
+        if pacer.enabled && (!use_quota || quota_left > 0u64) {
+            for i in 0u64..n_slots {
+                if slots[i].phase == .Idle {
+                    if now_ns < pacer.next_due_ns {
+                        break
+                    }
+                    let sl = std.mem.replace(mut slots[i], ConnSlot.empty())
+                    let sent_more = start_next_request(
+                        mut poll, mut sl, i, wire_single, wire_batch, pipeline, timeout_ns,
+                        mut pacer, mut sum, mut delta, live, now_rec, mut quota_left, use_quota,
+                    )
+                    if !sent_more {
+                        close_slot(mut poll, mut sl, live)
+                    }
+                    slots[i] = move sl
+                }
+            }
+        }
+
         // Check if quota-based run has finished all in-flight slots.
         if use_quota && quota_left == 0u64 {
             let any_open = for i in 0u64..n_slots {
-                if slots[i].phase != .Closed {
+                if slots[i].phase != .Closed && slots[i].phase != .Idle {
                     break true
                 }
             } else {
@@ -809,11 +864,12 @@ priv fn run_worker(
             }
         }
 
-        let wait_ns = if end_ns > 0u64 && end_ns > now_ns && (end_ns - now_ns) < POLL_SLICE_NS {
+        let base_wait = if end_ns > 0u64 && end_ns > now_ns && (end_ns - now_ns) < POLL_SLICE_NS {
             end_ns - now_ns
         } else {
             POLL_SLICE_NS
         }
+        let wait_ns = pacer.wait_ns(now_ns, base_wait)
         let wres = try std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))
         let tick_ns = std.sys.Clock.now()
         let tick_rec = tick_ns >= record_start_ns
@@ -846,7 +902,7 @@ priv fn run_worker(
                         } else if keep_running {
                             let started_more = start_next_request(
                                 mut poll, mut sl, idx, wire_single, wire_batch, pipeline, timeout_ns,
-                                mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
+                                mut pacer, mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
                             )
                             if !started_more {
                                 close_slot(mut poll, mut sl, live)
@@ -854,6 +910,11 @@ priv fn run_worker(
                         } else {
                             close_slot(mut poll, mut sl, live)
                         }
+                    }
+                } else if sl.phase == .Idle {
+                    // Server closed or sent unsolicited bytes on an idle keep-alive socket: close cleanly.
+                    if ev.readable || dead {
+                        close_slot(mut poll, mut sl, live)
                     }
                 } else {
                     if sl.phase == .Sending && ev.writable {
@@ -872,15 +933,15 @@ priv fn run_worker(
                                     }
                                     process_rx_buffer(
                                         mut poll, mut sl, idx, wire_single, wire_batch, pipeline,
-                                        is_head_req, keep_alive, timeout_ns, false, keep_running,
-                                        mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
+                                        is_head_req, keep_alive, latency_correction, timeout_ns, false, keep_running,
+                                        mut pacer, mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
                                     )
                                 } else {
                                     // Peer closed cleanly (EOF).
                                     process_rx_buffer(
                                         mut poll, mut sl, idx, wire_single, wire_batch, pipeline,
-                                        is_head_req, keep_alive, timeout_ns, true, keep_running,
-                                        mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
+                                        is_head_req, keep_alive, latency_correction, timeout_ns, true, keep_running,
+                                        mut pacer, mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
                                     )
                                 }
                             }
@@ -888,8 +949,8 @@ priv fn run_worker(
                                 if dead {
                                     process_rx_buffer(
                                         mut poll, mut sl, idx, wire_single, wire_batch, pipeline,
-                                        is_head_req, keep_alive, timeout_ns, true, keep_running,
-                                        mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
+                                        is_head_req, keep_alive, latency_correction, timeout_ns, true, keep_running,
+                                        mut pacer, mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
                                     )
                                 }
                             }
@@ -908,7 +969,7 @@ priv fn run_worker(
                 if sl.phase == .Closed && keep_running && (!use_quota || quota_left > 0u64) {
                     dial_slot(
                         mut poll, mut sl, idx, target, wire_single, wire_batch, pipeline, timeout_ns,
-                        mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
+                        mut pacer, mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
                     )
                 }
                 slots[idx] = move sl
@@ -920,7 +981,7 @@ priv fn run_worker(
             next_sweep_ns = tick_ns + SWEEP_INTERVAL_NS
             for i in 0u64..n_slots {
                 let sl = std.mem.replace(mut slots[i], ConnSlot.empty())
-                if sl.phase != .Closed && sl.deadline_ns > 0u64 && tick_ns >= sl.deadline_ns {
+                if sl.phase != .Closed && sl.phase != .Idle && sl.deadline_ns > 0u64 && tick_ns >= sl.deadline_ns {
                     if tick_rec {
                         sum.err_timeout = sum.err_timeout + 1u64
                         delta.err_total = delta.err_total + 1u64
@@ -930,7 +991,7 @@ priv fn run_worker(
                 if sl.phase == .Closed && keep_running && (!use_quota || quota_left > 0u64) {
                     dial_slot(
                         mut poll, mut sl, i, target, wire_single, wire_batch, pipeline, timeout_ns,
-                        mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
+                        mut pacer, mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
                     )
                 }
                 slots[i] = move sl
@@ -990,6 +1051,7 @@ pub fn execute_run(
     let nw64 = n_workers.to_u64()
     let base_q = plan.max_requests / nw64
     let extra_q = plan.max_requests % nw64
+    let worker_rate = if plan.rate_rps > 0.0 { plan.rate_rps / n_workers.to_f64() } else { 0.0 }
 
     let merged = scope {
         let tasks: Vec<std.tasks.Task<RunSummary, std.sys.IoError>> = []
@@ -1005,6 +1067,8 @@ pub fn execute_run(
                     plan.keep_alive,
                     pipeline,
                     wc,
+                    worker_rate,
+                    plan.latency_correction,
                     record_start_ns,
                     end_ns,
                     timeout_ns,

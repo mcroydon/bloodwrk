@@ -1,0 +1,88 @@
+/// Pure sans-I/O (`caps: []`, zero `unsafe`) open-loop constant-rate request pacer
+/// with Coordinated Omission (CO) latency correction (Gil Tene / `wrk2` / `oha -q`).
+namespace stats
+
+/// Deterministic virtual-schedule open-loop pacer for one loadgen worker.
+@derive(Eq, Show, Copy)
+pub struct RatePacer {
+    pub enabled: bool
+    pub interval_ns: u64
+    pub next_due_ns: u64
+}
+
+/// Creates a disabled pacer (closed-loop max-throughput mode).
+pub fn RatePacer.disabled() -> RatePacer {
+    RatePacer {
+        enabled: false,
+        interval_ns: 0u64,
+        next_due_ns: 0u64,
+    }
+}
+
+/// Creates an enabled open-loop pacer targeting `rate_rps` requests/sec for one worker,
+/// issuing batches of `batch_size` (typically `pipeline`, default `1`) starting at `start_ns`.
+pub fn RatePacer.new(rate_rps: f64, start_ns: u64, batch_size: u32) -> RatePacer {
+    if rate_rps <= 0.0 {
+        return RatePacer.disabled()
+    }
+    let bs = if batch_size == 0u32 { 1u32 } else { batch_size }
+    let raw = (1_000_000_000.0 * bs.to_f64()) / rate_rps
+    let interval_ns = if raw < 1.0 { 1u64 } else { raw.to_u64() }
+    RatePacer {
+        enabled: true,
+        interval_ns,
+        next_due_ns: start_ns,
+    }
+}
+
+/// Attempts to claim the next scheduled request slot at `now_ns`.
+///
+/// - In closed-loop mode (`!enabled`), always returns `.Some(now_ns)`.
+/// - In open-loop mode (`enabled`), returns `.Some(scheduled_ns)` when `now_ns >= next_due_ns`
+///   and advances `next_due_ns` by `interval_ns` (preserving true virtual arrival times even if
+///   the server stalled — preventing Coordinated Omission).
+pub fn RatePacer.try_take(mut p: RatePacer, now_ns: u64) -> Option<u64> {
+    if !p.enabled {
+        return .Some(now_ns)
+    }
+    if now_ns >= p.next_due_ns {
+        let scheduled = p.next_due_ns
+        p.next_due_ns = p.next_due_ns + p.interval_ns
+        .Some(scheduled)
+    } else {
+        .None
+    }
+}
+
+/// Resets the virtual schedule anchor to `now_ns` (used when exiting warmup so warmup stalls
+/// do not create an artificial backlog at `t = 0`).
+pub fn RatePacer.reset_anchor(mut p: RatePacer, now_ns: u64) {
+    if p.enabled {
+        p.next_due_ns = now_ns
+    }
+}
+
+/// Returns the maximum nanoseconds a worker should sleep in `Poll.wait` before the next
+/// scheduled request becomes due (`0` if already due, `max_wait_ns` if disabled).
+pub fn RatePacer.wait_ns(p: RatePacer, now_ns: u64, max_wait_ns: u64) -> u64 {
+    if !p.enabled {
+        return max_wait_ns
+    }
+    if now_ns >= p.next_due_ns {
+        0u64
+    } else {
+        let rem = p.next_due_ns - now_ns
+        if rem < max_wait_ns { rem } else { max_wait_ns }
+    }
+}
+
+/// Computes observed request latency in microseconds, using `scheduled_ns` when
+/// Coordinated Omission `latency_correction` is enabled or `send_ns` otherwise.
+pub fn compute_latency_us(scheduled_ns: u64, send_ns: u64, done_ns: u64, latency_correction: bool) -> u64 {
+    let origin = if latency_correction { scheduled_ns } else { send_ns }
+    if done_ns >= origin {
+        (done_ns - origin) / 1000u64
+    } else {
+        0u64
+    }
+}

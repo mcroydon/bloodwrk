@@ -208,6 +208,24 @@ pub fn parse_target_url(raw: str) -> TargetSpec fails { ConfigError } {
     }
 }
 
+/// Parses a target request rate (`-q` / `--rate`), supporting plain numbers or `k` suffix (e.g. `500`, `10k`, `2.5k`).
+pub fn parse_rate_rps(raw: str) -> f64 fails { ConfigError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail ConfigError { message: "empty rate" }
+    }
+    let (num_str, mult): (str, f64) = if s.ends_with("k") || s.ends_with("K") {
+        (s[0u64..(s.len() - 1u64)].clone(), 1000.0)
+    } else {
+        (s.clone(), 1.0)
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(num_str)
+    match parsed {
+        .Some(v) if v > 0.0 && (v * mult) <= 100_000_000.0 => v * mult
+        _ => fail ConfigError { message: "invalid rate (expected positive RPS, e.g. 5000 or 10k): $raw" }
+    }
+}
+
 /// Evaluates CI pass/fail thresholds against observed metrics, returning failure reasons (empty = PASS).
 pub fn evaluate_thresholds(
     thresholds: CiThresholds,

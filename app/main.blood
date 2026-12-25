@@ -28,6 +28,8 @@ pub struct CliOpts {
     pub warmup_ms: u64 = 0u64
     pub timeout_ms: u64 = 5_000u64
     pub pipeline: u32 = 1u32
+    pub rate_rps: f64 = 0.0
+    pub latency_correction: bool = false
     pub keep_alive: bool = true
     pub no_tui: bool = false
     pub output: OutputFormat = .Text
@@ -37,7 +39,7 @@ pub struct CliOpts {
 }
 
 priv fn usage_text() -> str {
-    "bloodwrk ${VERSION} — Pure-Blood HTTP/1.1 load generator (zero crypto, zero unsafe)\n\nUSAGE:\n  bloodwrk [OPTIONS] <URL>\n\nOPTIONS:\n  -c, --connections <N>      Concurrent connections (default: 32)\n  -t, --workers <N>          Evented Poll worker threads (default: 4)\n  -d, --duration <DUR>       Test duration, e.g. 500ms, 10s, 2m (default: 10s)\n  -n, --requests <N>         Fixed total request count (overrides default duration)\n  -m, --method <METHOD>      HTTP method (default: GET)\n  -H, --header <K: V>        Add custom HTTP header (repeatable)\n  -b, --body <DATA>          Inline request body string\n  -D, --body-file <PATH>     Read request body bytes from file\n      --warmup <DUR>         Warmup duration excluded from stats (default: 0s)\n      --timeout <DUR>        Per-request timeout (default: 5s)\n      --pipeline <K>         HTTP/1.1 pipelined requests per write (default: 1)\n      --unix-socket <PATH>   Connect via Unix domain socket instead of TCP\n      --no-keepalive         Send Connection: close on every request\n      --no-tui               Disable interactive live TUI (plain summary only)\n  -o, --output <FMT>         Output format: text, json, or csv (default: text)\n      --max-p99-ms <MS>      CI gate: fail (exit 2) if P99 latency exceeds MS\n      --min-rps <RPS>        CI gate: fail (exit 2) if throughput is below RPS\n      --max-error-rate <PCT> CI gate: fail (exit 2) if error % exceeds PCT\n  -V, --version              Print version and exit\n  -h, --help                 Print this help message\n"
+    "bloodwrk ${VERSION} — Pure-Blood HTTP/1.1 load generator (zero crypto, zero unsafe)\n\nUSAGE:\n  bloodwrk [OPTIONS] <URL>\n\nOPTIONS:\n  -c, --connections <N>      Concurrent connections (default: 32)\n  -t, --workers <N>          Evented Poll worker threads (default: 4)\n  -d, --duration <DUR>       Test duration, e.g. 500ms, 10s, 2m (default: 10s)\n  -n, --requests <N>         Fixed total request count (overrides default duration)\n  -m, --method <METHOD>      HTTP method (default: GET)\n  -H, --header <K: V>        Add custom HTTP header (repeatable)\n  -b, --body <DATA>          Inline request body string\n  -D, --body-file <PATH>     Read request body bytes from file\n      --warmup <DUR>         Warmup duration excluded from stats (default: 0s)\n      --timeout <DUR>        Per-request timeout (default: 5s)\n      --pipeline <K>         HTTP/1.1 pipelined requests per write (default: 1)\n  -q, --rate <RPS>           Open-loop constant request rate, e.g. 5000 or 10k\n      --latency-correction   Correct latency for Coordinated Omission (requires -q)\n      --unix-socket <PATH>   Connect via Unix domain socket instead of TCP\n      --no-keepalive         Send Connection: close on every request\n      --no-tui               Disable interactive live TUI (plain summary only)\n  -o, --output <FMT>         Output format: text, json, or csv (default: text)\n      --max-p99-ms <MS>      CI gate: fail (exit 2) if P99 latency exceeds MS\n      --min-rps <RPS>        CI gate: fail (exit 2) if throughput is below RPS\n      --max-error-rate <PCT> CI gate: fail (exit 2) if error % exceeds PCT\n  -V, --version              Print version and exit\n  -h, --help                 Print this help message\n"
 }
 
 /// Parses `oha`/`wrk`-compatible CLI arguments into `CliOpts`.
@@ -59,6 +61,13 @@ pub fn parse_cli_args(args: Vec<str>) -> CliOpts fails { scenario.ConfigError } 
         } else if a == "--no-tui" {
             o.no_tui = true
             i = i + 1u64
+        } else if a == "--latency-correction" {
+            o.latency_correction = true
+            i = i + 1u64
+        } else if a == "-q" || a == "--rate" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            o.rate_rps = scenario.parse_rate_rps(args[i + 1u64])?
+            i = i + 2u64
         } else if a == "-c" || a == "--connections" {
             if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
             let v: Option<u64> = try std.num.parse_u64(args[i + 1u64])
@@ -269,6 +278,8 @@ pub fn main() -> u8 needs {
             max_requests: opts.max_requests,
             warmup_ms: opts.warmup_ms,
             timeout_ms: opts.timeout_ms,
+            rate_rps: opts.rate_rps,
+            latency_correction: opts.latency_correction,
         }
 
         let signals = std.sys.Signals.open([.Int, .Term])?

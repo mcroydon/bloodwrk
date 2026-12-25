@@ -114,3 +114,26 @@ test "fuzz: arbitrary HDR recordings and merges never trap and keep percentiles 
     assert p50 <= p95 && p95 <= p99 && p99 <= a.max_val
     assert p50 >= a.min_val || a.min_val > MAX_TRACKABLE_US
 }
+
+test "RatePacer enforces constant-rate arrival schedule and exposes Coordinated Omission stalls" {
+    // 1000 RPS -> 1 ms (1_000_000 ns) interval.
+    let p = RatePacer.new(1000.0, 10_000_000u64, 1u32)
+    assert p.enabled && p.interval_ns == 1_000_000u64
+
+    // t = 10ms: first slot due immediately.
+    assert p.try_take(10_000_000u64) == .Some(10_000_000u64)
+    // t = 10.4ms: not due yet; wait_ns = 600_000 ns.
+    assert p.try_take(10_400_000u64) == .None
+    assert p.wait_ns(10_400_000u64, 10_000_000u64) == 600_000u64
+
+    // Simulate a 50ms server stall: worker wakes at t = 61ms.
+    // Request #2 was scheduled for t = 11ms, actually sent at t = 61ms, finishes at t = 61.2ms.
+    let sched = match p.try_take(61_000_000u64) {
+        .Some(s) => s
+        .None => 0u64
+    }
+    assert sched == 11_000_000u64
+    // Uncorrected latency sees only 200 us service time; CO-corrected sees full 50.2 ms wait!
+    assert compute_latency_us(sched, 61_000_000u64, 61_200_000u64, false) == 200u64
+    assert compute_latency_us(sched, 61_000_000u64, 61_200_000u64, true) == 50_200u64
+}

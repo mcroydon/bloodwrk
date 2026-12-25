@@ -176,3 +176,42 @@ test "end-to-end loadgen completes exact fixed request count over keep-alive and
         assert sum2.total_errors() == 0u64
     }
 }
+
+test "end-to-end open-loop -q rate pacing limits RPS accurately with latency correction" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (port, raw) = bind_ephemeral()?
+        let srv_stop = std.sync.Atomic.new(false)
+        let run_stop = std.sync.Atomic.new(false)
+        let live = LiveCounters.new()
+        let req = h1client.build_request_bytes("GET", "/paced", "127.0.0.1:$port", [], std.bytes.of_str(""), true)?
+
+        let res = scope {
+            let t_srv = fork { run_mock_server(raw, srv_stop, false) }
+            let plan = RunPlan {
+                target: .Tcp { addr: std.sys.SocketAddr.localhost(port) },
+                wire_req: move req,
+                is_head_req: false,
+                keep_alive: true,
+                pipeline: 1u32,
+                connections: 4u32,
+                workers: 2u32,
+                duration_ms: 400u64,
+                max_requests: 0u64,
+                warmup_ms: 0u64,
+                timeout_ms: 2000u64,
+                rate_rps: 200.0,
+                latency_correction: true,
+            }
+            let done = std.sync.Atomic.new(false)
+            let r = try execute_run(plan, run_stop, live, done)
+            srv_stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_srv)
+            move r
+        }
+        let sum = res?
+        // 200 RPS over 0.4s -> ~80 requests (generous 40..130 bounds for CI jitter, far below unpaced 50k+).
+        assert sum.completed >= 40u64 && sum.completed <= 130u64
+        assert sum.status_2xx == sum.completed
+        assert sum.total_errors() == 0u64
+    }
+}
