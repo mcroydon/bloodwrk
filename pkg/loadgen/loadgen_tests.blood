@@ -1,0 +1,178 @@
+/// Live loopback E2E tests for `pkg/loadgen` (keep-alive, chunked, pipelining, & error accounting).
+namespace loadgen
+
+priv fn run_mock_server(
+    raw_listener: i32,
+    stop: std.sync.Atomic<bool>,
+    chunked: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    let lis = std.os.from_raw(raw_listener)
+    let _ = std.sys.Net.set_nonblocking(lis, true) ?? ()
+    let lfd = std.os.into_raw(move lis)
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => move p
+        .Err(_) => {
+            close_raw_fd(lfd)
+            return
+        }
+    }
+    std.sys.Poll.register(mut poll, lfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) ?? ()
+
+    let resp = if chunked {
+        std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    } else {
+        std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+    }
+    let conns: Vec<i32> = []
+    let rxs: Vec<std.bytes.Bytes> = []
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
+
+    while !stop.load(.Acquire) {
+        let wr = try std.sys.Poll.wait(mut poll, mut ready, .Some(10_000_000u64))
+        if wr.is_err() {
+            continue
+        }
+        for i in 0u64..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == 1u64 {
+                loop {
+                    let lf = std.os.from_raw(lfd)
+                    let acc = try std.sys.Net.accept_nonblocking(lf)
+                    let _ = std.os.into_raw(move lf)
+                    let .Ok(cfd) = move acc else { break }
+                    let raw = std.os.into_raw(move cfd)
+                    let idx = conns.len()
+                    conns.push(raw)
+                    rxs.push(std.bytes.Bytes.with_capacity(4096u64))
+                    std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: idx + 2u64 }, std.sys.Interest.of(.Readable)) ?? ()
+                }
+            } else if ev.token.raw >= 2u64 {
+                let idx = ev.token.raw - 2u64
+                if idx >= conns.len() || conns[idx] < 0i32 {
+                    continue
+                }
+                let fd = conns[idx]
+                let f = std.os.from_raw(fd)
+                let rr = try std.sys.Net.recv_upto(f, mut rxs[idx], 4096u64)
+                let closed = match rr {
+                    .Ok(0u64) => true
+                    .Ok(_) => {
+                        // Reply once for each `\r\n\r\n` request boundary (supports pipelining!).
+                        loop {
+                            let s = rxs[idx].to_str() ?? ""
+                            match try s.find("\r\n\r\n") {
+                                .Ok(p) => {
+                                    let _ = try std.sys.Net.send(f, resp)
+                                    consume_rx(mut rxs[idx], p + 4u64)
+                                }
+                                .Err(_) => break
+                            }
+                        }
+                        false
+                    }
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => false
+                    .Err(_) => true
+                }
+                let _ = std.os.into_raw(move f)
+                if closed {
+                    std.sys.Poll.deregister(mut poll, fd) ?? ()
+                    close_raw_fd(fd)
+                    conns[idx] = -1i32
+                }
+            }
+        }
+    }
+    for i in 0u64..conns.len() {
+        if conns[i] >= 0i32 {
+            std.sys.Poll.deregister(mut poll, conns[i]) ?? ()
+            close_raw_fd(conns[i])
+        }
+    }
+    std.sys.Poll.deregister(mut poll, lfd) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    close_raw_fd(lfd)
+}
+
+priv fn bind_ephemeral() -> (u16, i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let lis = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    let pr = try std.sys.Net.local_port(lis)
+    match pr {
+        .Ok(port) => (port, std.os.into_raw(move lis))
+        .Err(e) => {
+            std.sys.Net.close_quiet(move lis)
+            fail e
+        }
+    }
+}
+
+test "end-to-end loadgen completes exact fixed request count over keep-alive and chunked responses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Fixed Content-Length + pipelining depth 4 across 2 workers (exact 400 requests).
+        let (port1, raw1) = bind_ephemeral()?
+        let srv_stop1 = std.sync.Atomic.new(false)
+        let run_stop1 = std.sync.Atomic.new(false)
+        let live1 = LiveCounters.new()
+        let req1 = h1client.build_request_bytes("GET", "/ok", "127.0.0.1:$port1", [], std.bytes.of_str(""), true)?
+
+        let res1 = scope {
+            let t_srv = fork { run_mock_server(raw1, srv_stop1, false) }
+            let plan = RunPlan {
+                target: .Tcp { addr: std.sys.SocketAddr.localhost(port1) },
+                wire_req: move req1,
+                is_head_req: false,
+                keep_alive: true,
+                pipeline: 4u32,
+                connections: 8u32,
+                workers: 2u32,
+                duration_ms: 0u64,
+                max_requests: 400u64,
+                warmup_ms: 0u64,
+                timeout_ms: 2000u64,
+            }
+            let done1 = std.sync.Atomic.new(false)
+            let res = try execute_run(plan, run_stop1, live1, done1)
+            srv_stop1.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_srv)
+            move res
+        }
+        let sum1 = res1?
+        assert sum1.completed == 400u64
+        assert sum1.status_2xx == 400u64
+        assert sum1.total_errors() == 0u64
+        assert sum1.hist.count() == 400u64
+        assert sum1.connects <= 16u64
+
+        // 2. Chunked responses over keep-alive (exact 100 requests).
+        let (port2, raw2) = bind_ephemeral()?
+        let srv_stop2 = std.sync.Atomic.new(false)
+        let run_stop2 = std.sync.Atomic.new(false)
+        let live2 = LiveCounters.new()
+        let req2 = h1client.build_request_bytes("GET", "/chunked", "127.0.0.1:$port2", [], std.bytes.of_str(""), true)?
+
+        let res2 = scope {
+            let t_srv = fork { run_mock_server(raw2, srv_stop2, true) }
+            let plan = RunPlan {
+                target: .Tcp { addr: std.sys.SocketAddr.localhost(port2) },
+                wire_req: move req2,
+                is_head_req: false,
+                keep_alive: true,
+                pipeline: 1u32,
+                connections: 4u32,
+                workers: 1u32,
+                duration_ms: 0u64,
+                max_requests: 100u64,
+                warmup_ms: 0u64,
+                timeout_ms: 2000u64,
+            }
+            let done2 = std.sync.Atomic.new(false)
+            let res = try execute_run(plan, run_stop2, live2, done2)
+            srv_stop2.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_srv)
+            move res
+        }
+        let sum2 = res2?
+        assert sum2.completed == 100u64
+        assert sum2.status_2xx == 100u64
+        assert sum2.total_errors() == 0u64
+    }
+}

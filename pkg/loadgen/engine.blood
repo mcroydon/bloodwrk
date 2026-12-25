@@ -1,0 +1,1016 @@
+/// High-throughput multi-worker `std.sys.Poll` non-blocking HTTP/1.1 load generator engine.
+///
+/// Design highlights:
+/// - Zero-`kevent`-churn: steady-state keep-alive sockets remain registered `.Readable` (0 poll modifies/req).
+/// - Zero-allocation hot path: pre-serialized `wire_req` sent via `send_from`, flat `ConnSlot` pool,
+///   fixed-memory `stats.HdrHistogram` per worker (22.5 KiB), zero cross-worker locks.
+/// - Supports TCP (IPv4/IPv6) & Unix domain sockets, `--pipeline K`, `--no-keepalive`, `--warmup`,
+///   per-request `--timeout`, duration (`-d`) or fixed-count (`-n`), and live atomic progress snapshots.
+namespace loadgen
+
+pub const VERSION: str = "0.1.0"
+
+priv const INTEREST_NONE: u8 = 0u8
+priv const INTEREST_R: u8 = 1u8
+priv const INTEREST_W: u8 = 2u8
+priv const INTEREST_RW: u8 = 3u8
+priv const RX_CHUNK_BYTES: u64 = 65_536u64
+priv const POLL_SLICE_NS: u64 = 10_000_000u64 // 10 ms tick for timeouts, snapshots, & stop checks
+priv const SNAPSHOT_FLUSH_NS: u64 = 50_000_000u64 // 50 ms live counter flush (zero hot-path contention)
+priv const SWEEP_INTERVAL_NS: u64 = 100_000_000u64 // 100 ms timeout sweep
+
+/// Resolved network endpoint for workers to dial without runtime DNS lookups.
+@derive(Eq, Show)
+pub enum DialTarget {
+    Tcp { addr: std.sys.SocketAddr }
+    Unix { path: str }
+}
+
+/// Parameters controlling one load generation run.
+pub struct RunPlan {
+    pub target: DialTarget
+    pub wire_req: std.bytes.Bytes
+    pub is_head_req: bool
+    pub keep_alive: bool
+    pub pipeline: u32
+    pub connections: u32
+    pub workers: u32
+    pub duration_ms: u64
+    pub max_requests: u64
+    pub warmup_ms: u64
+    pub timeout_ms: u64
+}
+
+/// Lock-free atomic progress counters shared between workers and the live TUI / progress reporter.
+pub struct LiveCounters {
+    pub completed: std.sync.Atomic<u64>
+    pub bytes_read: std.sync.Atomic<u64>
+    pub bytes_written: std.sync.Atomic<u64>
+    pub status_2xx: std.sync.Atomic<u64>
+    pub status_3xx: std.sync.Atomic<u64>
+    pub status_4xx: std.sync.Atomic<u64>
+    pub status_5xx: std.sync.Atomic<u64>
+    pub err_total: std.sync.Atomic<u64>
+    pub lat_sum_us: std.sync.Atomic<u64>
+    pub lat_count: std.sync.Atomic<u64>
+    pub active_conns: std.sync.Atomic<u64>
+}
+
+pub fn LiveCounters.new() -> LiveCounters {
+    LiveCounters {
+        completed: std.sync.Atomic.new(0u64),
+        bytes_read: std.sync.Atomic.new(0u64),
+        bytes_written: std.sync.Atomic.new(0u64),
+        status_2xx: std.sync.Atomic.new(0u64),
+        status_3xx: std.sync.Atomic.new(0u64),
+        status_4xx: std.sync.Atomic.new(0u64),
+        status_5xx: std.sync.Atomic.new(0u64),
+        err_total: std.sync.Atomic.new(0u64),
+        lat_sum_us: std.sync.Atomic.new(0u64),
+        lat_count: std.sync.Atomic.new(0u64),
+        active_conns: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// Aggregated final metrics from one worker or merged across all workers.
+pub struct RunSummary {
+    pub hist: stats.HdrHistogram
+    pub elapsed_ns: u64
+    pub completed: u64
+    pub status_2xx: u64
+    pub status_3xx: u64
+    pub status_4xx: u64
+    pub status_5xx: u64
+    pub status_other: u64
+    pub err_connect: u64
+    pub err_timeout: u64
+    pub err_reset: u64
+    pub err_http: u64
+    pub bytes_read: u64
+    pub bytes_written: u64
+    pub connects: u64
+}
+
+pub fn RunSummary.empty() -> RunSummary {
+    RunSummary {
+        hist: stats.HdrHistogram.new(),
+        elapsed_ns: 0u64,
+        completed: 0u64,
+        status_2xx: 0u64,
+        status_3xx: 0u64,
+        status_4xx: 0u64,
+        status_5xx: 0u64,
+        status_other: 0u64,
+        err_connect: 0u64,
+        err_timeout: 0u64,
+        err_reset: 0u64,
+        err_http: 0u64,
+        bytes_read: 0u64,
+        bytes_written: 0u64,
+        connects: 0u64,
+    }
+}
+
+pub fn RunSummary.total_errors(s: RunSummary) -> u64 {
+    s.err_connect + s.err_timeout + s.err_reset + s.err_http
+}
+
+pub fn RunSummary.rps(s: RunSummary) -> f64 {
+    if s.elapsed_ns == 0u64 {
+        0.0
+    } else {
+        (s.completed.to_f64() * 1_000_000_000.0) / s.elapsed_ns.to_f64()
+    }
+}
+
+pub fn RunSummary.read_bytes_per_sec(s: RunSummary) -> f64 {
+    if s.elapsed_ns == 0u64 {
+        0.0
+    } else {
+        (s.bytes_read.to_f64() * 1_000_000_000.0) / s.elapsed_ns.to_f64()
+    }
+}
+
+pub fn RunSummary.error_rate_pct(s: RunSummary) -> f64 {
+    let total = s.completed + s.total_errors()
+    if total == 0u64 {
+        0.0
+    } else {
+        (s.total_errors().to_f64() * 100.0) / total.to_f64()
+    }
+}
+
+pub fn RunSummary.merge(mut dst: RunSummary, src: RunSummary) {
+    dst.hist.merge(src.hist)
+    dst.completed = dst.completed + src.completed
+    dst.status_2xx = dst.status_2xx + src.status_2xx
+    dst.status_3xx = dst.status_3xx + src.status_3xx
+    dst.status_4xx = dst.status_4xx + src.status_4xx
+    dst.status_5xx = dst.status_5xx + src.status_5xx
+    dst.status_other = dst.status_other + src.status_other
+    dst.err_connect = dst.err_connect + src.err_connect
+    dst.err_timeout = dst.err_timeout + src.err_timeout
+    dst.err_reset = dst.err_reset + src.err_reset
+    dst.err_http = dst.err_http + src.err_http
+    dst.bytes_read = dst.bytes_read + src.bytes_read
+    dst.bytes_written = dst.bytes_written + src.bytes_written
+    dst.connects = dst.connects + src.connects
+}
+
+@derive(Eq, Show, Copy)
+priv enum SlotPhase {
+    Closed
+    Connecting
+    Sending
+    ReadingHead
+    ReadingBody
+}
+
+@derive(Eq, Show, Copy)
+priv enum BodyMode {
+    None
+    Fixed { remaining: u64 }
+    Chunked
+    UntilEof
+}
+
+priv struct ConnSlot {
+    fd: i32
+    interest: u8
+    phase: SlotPhase
+    tx_off: u64
+    tx_limit: u64
+    in_flight: u32
+    req_start_ns: u64
+    deadline_ns: u64
+    resp_keep_alive: bool
+    resp_status: u16
+    body_mode: BodyMode
+    chunk_dec: h1client.ChunkSkipper
+    rx: std.bytes.Bytes
+}
+
+priv fn ConnSlot.empty() -> ConnSlot {
+    ConnSlot {
+        fd: -1i32,
+        interest: INTEREST_NONE,
+        phase: .Closed,
+        tx_off: 0u64,
+        tx_limit: 0u64,
+        in_flight: 0u32,
+        req_start_ns: 0u64,
+        deadline_ns: 0u64,
+        resp_keep_alive: true,
+        resp_status: 0u16,
+        body_mode: .None,
+        chunk_dec: h1client.ChunkSkipper.new(),
+        rx: std.bytes.Bytes.with_capacity(RX_CHUNK_BYTES),
+    }
+}
+
+priv struct WorkerDelta {
+    completed: u64 = 0u64
+    bytes_read: u64 = 0u64
+    bytes_written: u64 = 0u64
+    status_2xx: u64 = 0u64
+    status_3xx: u64 = 0u64
+    status_4xx: u64 = 0u64
+    status_5xx: u64 = 0u64
+    err_total: u64 = 0u64
+    lat_sum_us: u64 = 0u64
+    lat_count: u64 = 0u64
+}
+
+priv fn flush_delta(mut d: WorkerDelta, live: LiveCounters) {
+    if d.completed > 0u64 {
+        let _ = live.completed.fetch_add(d.completed, .Relaxed)
+        d.completed = 0u64
+    }
+    if d.bytes_read > 0u64 {
+        let _ = live.bytes_read.fetch_add(d.bytes_read, .Relaxed)
+        d.bytes_read = 0u64
+    }
+    if d.bytes_written > 0u64 {
+        let _ = live.bytes_written.fetch_add(d.bytes_written, .Relaxed)
+        d.bytes_written = 0u64
+    }
+    if d.status_2xx > 0u64 {
+        let _ = live.status_2xx.fetch_add(d.status_2xx, .Relaxed)
+        d.status_2xx = 0u64
+    }
+    if d.status_3xx > 0u64 {
+        let _ = live.status_3xx.fetch_add(d.status_3xx, .Relaxed)
+        d.status_3xx = 0u64
+    }
+    if d.status_4xx > 0u64 {
+        let _ = live.status_4xx.fetch_add(d.status_4xx, .Relaxed)
+        d.status_4xx = 0u64
+    }
+    if d.status_5xx > 0u64 {
+        let _ = live.status_5xx.fetch_add(d.status_5xx, .Relaxed)
+        d.status_5xx = 0u64
+    }
+    if d.err_total > 0u64 {
+        let _ = live.err_total.fetch_add(d.err_total, .Relaxed)
+        d.err_total = 0u64
+    }
+    if d.lat_count > 0u64 {
+        let _ = live.lat_sum_us.fetch_add(d.lat_sum_us, .Relaxed)
+        let _ = live.lat_count.fetch_add(d.lat_count, .Relaxed)
+        d.lat_sum_us = 0u64
+        d.lat_count = 0u64
+    }
+}
+
+priv fn close_raw_fd(fd: i32) needs { std.sys.Net } {
+    if fd >= 0i32 {
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+    }
+}
+
+priv fn sync_interest(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    slot_idx: u64,
+    cur: u8,
+    want: u8,
+) -> u8 needs { std.sys.Poll } {
+    if fd < 0i32 || cur == want {
+        return cur
+    }
+    if want == INTEREST_NONE {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        return INTEREST_NONE
+    }
+    let tok = std.sys.Token { raw: slot_idx + 1u64 }
+    let interest = if want == INTEREST_RW {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want == INTEREST_W {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let ok = if cur == INTEREST_NONE {
+        try {
+            std.sys.Poll.register(mut poll, fd, tok, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    } else {
+        try {
+            std.sys.Poll.modify(mut poll, fd, tok, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    if ok { want } else { cur }
+}
+
+priv fn close_slot(mut poll: std.sys.Poller, mut slot: ConnSlot, live: LiveCounters) needs { std.sys.Net, std.sys.Poll } {
+    if slot.fd >= 0i32 {
+        if slot.interest != INTEREST_NONE {
+            std.sys.Poll.deregister(mut poll, slot.fd) ?? ()
+            slot.interest = INTEREST_NONE
+        }
+        close_raw_fd(slot.fd)
+        slot.fd = -1i32
+        let _ = live.active_conns.fetch_sub(1u64, .Relaxed)
+    }
+    slot.phase = .Closed
+    slot.tx_off = 0u64
+    slot.tx_limit = 0u64
+    slot.in_flight = 0u32
+    slot.rx.clear()
+}
+
+priv fn consume_rx(mut buf: std.bytes.Bytes, n: u64) {
+    if n >= buf.len() {
+        buf.clear()
+    } else if n > 0u64 {
+        buf.consume(n)
+    }
+}
+
+priv fn record_status(mut sum: RunSummary, mut delta: WorkerDelta, status: u16, lat_us: u64, recording: bool) {
+    if !recording {
+        return
+    }
+    sum.completed = sum.completed + 1u64
+    sum.hist.record(lat_us)
+    delta.completed = delta.completed + 1u64
+    delta.lat_sum_us = delta.lat_sum_us + lat_us
+    delta.lat_count = delta.lat_count + 1u64
+    if status >= 200u16 && status <= 299u16 {
+        sum.status_2xx = sum.status_2xx + 1u64
+        delta.status_2xx = delta.status_2xx + 1u64
+    } else if status >= 300u16 && status <= 399u16 {
+        sum.status_3xx = sum.status_3xx + 1u64
+        delta.status_3xx = delta.status_3xx + 1u64
+    } else if status >= 400u16 && status <= 499u16 {
+        sum.status_4xx = sum.status_4xx + 1u64
+        delta.status_4xx = delta.status_4xx + 1u64
+    } else if status >= 500u16 && status <= 599u16 {
+        sum.status_5xx = sum.status_5xx + 1u64
+        delta.status_5xx = delta.status_5xx + 1u64
+    } else {
+        sum.status_other = sum.status_other + 1u64
+    }
+}
+
+/// Sends the next request (or pipeline batch of up to `pipeline` requests) on an open connected slot.
+priv fn start_next_request(
+    mut poll: std.sys.Poller,
+    mut slot: ConnSlot,
+    slot_idx: u64,
+    wire_req: std.bytes.Bytes,
+    single_len: u64,
+    pipeline: u32,
+    timeout_ns: u64,
+    mut sum: RunSummary,
+    mut delta: WorkerDelta,
+    live: LiveCounters,
+    recording: bool,
+    mut quota_left: u64,
+    use_quota: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let batch: u32 = if use_quota {
+        if quota_left == 0u64 {
+            return false
+        }
+        let p64 = pipeline.to_u64()
+        let take = if quota_left < p64 { quota_left } else { p64 }
+        quota_left = quota_left - take
+        take.to_u32()
+    } else {
+        pipeline
+    }
+
+    let now_ns = std.sys.Clock.now()
+    slot.req_start_ns = now_ns
+    slot.deadline_ns = if timeout_ns > 0u64 { now_ns + timeout_ns } else { 0u64 }
+    slot.tx_off = 0u64
+    slot.tx_limit = single_len * batch.to_u64()
+    slot.in_flight = batch
+    slot.phase = .Sending
+
+    // Attempt immediate non-blocking write (hits 1-syscall fast path on loopback/LAN!).
+    drive_send(mut poll, mut slot, slot_idx, wire_req, mut sum, mut delta, live, recording)
+    true
+}
+
+priv fn drive_send(
+    mut poll: std.sys.Poller,
+    mut slot: ConnSlot,
+    slot_idx: u64,
+    wire_req: std.bytes.Bytes,
+    mut sum: RunSummary,
+    mut delta: WorkerDelta,
+    live: LiveCounters,
+    recording: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    if slot.fd < 0i32 || slot.phase != .Sending {
+        return
+    }
+    let f = std.os.from_raw(slot.fd)
+    let failed = false
+    let blocked = false
+    while slot.tx_off < slot.tx_limit {
+        let rem = slot.tx_limit - slot.tx_off
+        let res = if slot.tx_limit == wire_req.len() {
+            try std.sys.Net.send_from(f, wire_req, slot.tx_off)
+        } else {
+            let chunk = wire_req.view_of()[slot.tx_off..slot.tx_limit]
+            try {
+                std.sys.Net.send(f, chunk)?
+                rem
+            }
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    blocked = true
+                    break
+                }
+                slot.tx_off = slot.tx_off + n
+                if recording {
+                    sum.bytes_written = sum.bytes_written + n
+                    delta.bytes_written = delta.bytes_written + n
+                }
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                blocked = true
+                break
+            }
+            .Err(_) => {
+                failed = true
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    if failed {
+        if recording {
+            sum.err_reset = sum.err_reset + 1u64
+            delta.err_total = delta.err_total + 1u64
+        }
+        close_slot(mut poll, mut slot, live)
+        return
+    }
+    if slot.tx_off >= slot.tx_limit {
+        slot.phase = .ReadingHead
+        slot.interest = sync_interest(mut poll, slot.fd, slot_idx, slot.interest, INTEREST_R)
+    } else if blocked {
+        slot.interest = sync_interest(mut poll, slot.fd, slot_idx, slot.interest, INTEREST_RW)
+    }
+}
+
+priv fn dial_slot(
+    mut poll: std.sys.Poller,
+    mut slot: ConnSlot,
+    slot_idx: u64,
+    target: DialTarget,
+    wire_req: std.bytes.Bytes,
+    single_len: u64,
+    pipeline: u32,
+    timeout_ns: u64,
+    mut sum: RunSummary,
+    mut delta: WorkerDelta,
+    live: LiveCounters,
+    recording: bool,
+    mut quota_left: u64,
+    use_quota: bool,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    if use_quota && quota_left == 0u64 {
+        return
+    }
+    match target {
+        .Tcp { addr } => {
+            let started = try std.sys.Net.connect_start(addr)
+            match move started {
+                .Ok(.Connected { fd }) => {
+                    let raw = std.os.into_raw(move fd)
+                    slot.fd = raw
+                    slot.interest = INTEREST_NONE
+                    slot.rx.clear()
+                    let _ = live.active_conns.fetch_add(1u64, .Relaxed)
+                    if recording { sum.connects = sum.connects + 1u64 }
+                    let _ = start_next_request(
+                        mut poll, mut slot, slot_idx, wire_req, single_len, pipeline, timeout_ns,
+                        mut sum, mut delta, live, recording, mut quota_left, use_quota,
+                    )
+                }
+                .Ok(.InProgress { fd }) => {
+                    let raw = std.os.into_raw(move fd)
+                    slot.fd = raw
+                    slot.interest = INTEREST_NONE
+                    slot.phase = .Connecting
+                    slot.rx.clear()
+                    let now_ns = std.sys.Clock.now()
+                    slot.deadline_ns = if timeout_ns > 0u64 { now_ns + timeout_ns } else { 0u64 }
+                    let _ = live.active_conns.fetch_add(1u64, .Relaxed)
+                    if recording { sum.connects = sum.connects + 1u64 }
+                    slot.interest = sync_interest(mut poll, raw, slot_idx, INTEREST_NONE, INTEREST_W)
+                }
+                .Err(_) => {
+                    if recording {
+                        sum.err_connect = sum.err_connect + 1u64
+                        delta.err_total = delta.err_total + 1u64
+                    }
+                }
+            }
+        }
+        .Unix { path } => {
+            let dialed = try std.sys.Unix.connect(path)
+            match move dialed {
+                .Ok(fd) => {
+                    let nb = try std.sys.Net.set_nonblocking(fd, true)
+                    let raw = std.os.into_raw(move fd)
+                    if nb.is_err() {
+                        close_raw_fd(raw)
+                        if recording {
+                            sum.err_connect = sum.err_connect + 1u64
+                            delta.err_total = delta.err_total + 1u64
+                        }
+                        return
+                    }
+                    slot.fd = raw
+                    slot.interest = INTEREST_NONE
+                    slot.rx.clear()
+                    let _ = live.active_conns.fetch_add(1u64, .Relaxed)
+                    if recording { sum.connects = sum.connects + 1u64 }
+                    let _ = start_next_request(
+                        mut poll, mut slot, slot_idx, wire_req, single_len, pipeline, timeout_ns,
+                        mut sum, mut delta, live, recording, mut quota_left, use_quota,
+                    )
+                }
+                .Err(_) => {
+                    if recording {
+                        sum.err_connect = sum.err_connect + 1u64
+                        delta.err_total = delta.err_total + 1u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parses all complete HTTP/1.1 responses currently buffered in `slot.rx`, recording latencies
+/// and issuing the next request/batch once `in_flight` reaches 0.
+priv fn process_rx_buffer(
+    mut poll: std.sys.Poller,
+    mut slot: ConnSlot,
+    slot_idx: u64,
+    wire_req: std.bytes.Bytes,
+    single_len: u64,
+    pipeline: u32,
+    is_head_req: bool,
+    want_keep_alive: bool,
+    timeout_ns: u64,
+    got_eof: bool,
+    keep_running: bool,
+    mut sum: RunSummary,
+    mut delta: WorkerDelta,
+    live: LiveCounters,
+    recording: bool,
+    mut quota_left: u64,
+    use_quota: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if slot.fd < 0i32 || (slot.phase != .ReadingHead && slot.phase != .ReadingBody) {
+            return
+        }
+        if slot.phase == .ReadingHead {
+            if slot.rx.is_empty() {
+                if got_eof {
+                    if recording {
+                        sum.err_reset = sum.err_reset + 1u64
+                        delta.err_total = delta.err_total + 1u64
+                    }
+                    close_slot(mut poll, mut slot, live)
+                }
+                return
+            }
+            match h1client.parse_response_head(slot.rx.view_of(), is_head_req) {
+                .Incomplete => {
+                    if got_eof {
+                        if recording {
+                            sum.err_reset = sum.err_reset + 1u64
+                            delta.err_total = delta.err_total + 1u64
+                        }
+                        close_slot(mut poll, mut slot, live)
+                    }
+                    return
+                }
+                .Error => {
+                    if recording {
+                        sum.err_http = sum.err_http + 1u64
+                        delta.err_total = delta.err_total + 1u64
+                    }
+                    close_slot(mut poll, mut slot, live)
+                    return
+                }
+                .Complete { meta } => {
+                    consume_rx(mut slot.rx, meta.head_len)
+                    if meta.is_interim {
+                        // Skip 1xx informational response and continue parsing final response head.
+                        continue
+                    }
+                    slot.resp_status = meta.status
+                    slot.resp_keep_alive = want_keep_alive && meta.keep_alive
+                    slot.body_mode = match meta.framing {
+                        .None => .None
+                        .Fixed { len } => .Fixed { remaining: len }
+                        .Chunked => .Chunked
+                        .UntilEof => .UntilEof
+                    }
+                    if meta.framing == .Chunked {
+                        slot.chunk_dec = h1client.ChunkSkipper.new()
+                    }
+                    slot.phase = .ReadingBody
+                }
+            }
+        }
+
+        // Phase == .ReadingBody
+        let done_resp = match slot.body_mode {
+            .None => true
+            .Fixed { remaining } => {
+                let avail = slot.rx.len()
+                let take = if avail < remaining { avail } else { remaining }
+                if take > 0u64 {
+                    consume_rx(mut slot.rx, take)
+                }
+                let left = remaining - take
+                slot.body_mode = .Fixed { remaining: left }
+                left == 0u64
+            }
+            .Chunked => {
+                match slot.chunk_dec.advance(slot.rx.view_of()) {
+                    .NeedMore { consumed } => {
+                        if consumed > 0u64 {
+                            consume_rx(mut slot.rx, consumed)
+                        }
+                        false
+                    }
+                    .Done { consumed } => {
+                        if consumed > 0u64 {
+                            consume_rx(mut slot.rx, consumed)
+                        }
+                        true
+                    }
+                    .Error => {
+                        if recording {
+                            sum.err_http = sum.err_http + 1u64
+                            delta.err_total = delta.err_total + 1u64
+                        }
+                        close_slot(mut poll, mut slot, live)
+                        return
+                    }
+                }
+            }
+            .UntilEof => {
+                if !slot.rx.is_empty() {
+                    slot.rx.clear()
+                }
+                got_eof
+            }
+        }
+
+        if !done_resp {
+            if got_eof {
+                if recording {
+                    sum.err_reset = sum.err_reset + 1u64
+                    delta.err_total = delta.err_total + 1u64
+                }
+                close_slot(mut poll, mut slot, live)
+            }
+            return
+        }
+
+        // One HTTP response completed cleanly!
+        let done_ns = std.sys.Clock.now()
+        let lat_us = if done_ns >= slot.req_start_ns { (done_ns - slot.req_start_ns) / 1000u64 } else { 0u64 }
+        record_status(mut sum, mut delta, slot.resp_status, lat_us, recording)
+
+        if slot.in_flight > 0u32 {
+            slot.in_flight = slot.in_flight - 1u32
+        }
+
+        if slot.in_flight > 0u32 {
+            if !slot.resp_keep_alive || got_eof {
+                close_slot(mut poll, mut slot, live)
+                return
+            }
+            slot.phase = .ReadingHead
+            continue
+        }
+
+        // Entire request (or pipelined batch) completed!
+        if !keep_running || !slot.resp_keep_alive || got_eof || !slot.rx.is_empty() {
+            close_slot(mut poll, mut slot, live)
+            return
+        }
+
+        // Reuse the live keep-alive socket immediately (0 kevent syscalls!).
+        let sent_more = start_next_request(
+            mut poll, mut slot, slot_idx, wire_req, single_len, pipeline, timeout_ns,
+            mut sum, mut delta, live, recording, mut quota_left, use_quota,
+        )
+        if !sent_more {
+            close_slot(mut poll, mut slot, live)
+        }
+        return
+    }
+}
+
+/// Runs one independent `std.sys.Poll` worker thread for `worker_conns` concurrent connections.
+priv fn run_worker(
+    target: DialTarget,
+    wire_req: std.bytes.Bytes,
+    single_len: u64,
+    is_head_req: bool,
+    keep_alive: bool,
+    pipeline: u32,
+    worker_conns: u32,
+    record_start_ns: u64,
+    end_ns: u64,
+    timeout_ns: u64,
+    quota_init: u64,
+    use_quota: bool,
+    stop_flag: std.sync.Atomic<bool>,
+    live: LiveCounters,
+) -> RunSummary needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let n_slots = worker_conns.to_u64()
+    let slots: Vec<ConnSlot> = Vec.with_capacity(n_slots)
+    for _ in 0u64..n_slots {
+        slots.push(ConnSlot.empty())
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let sum = RunSummary.empty()
+    let delta = WorkerDelta {}
+    let quota_left = quota_init
+    let init_ns = std.sys.Clock.now()
+    let next_flush_ns = init_ns + SNAPSHOT_FLUSH_NS
+    let next_sweep_ns = init_ns + SWEEP_INTERVAL_NS
+
+    // Initial dial across all slots for this worker.
+    let init_rec = init_ns >= record_start_ns
+    for i in 0u64..n_slots {
+        if stop_flag.load(.Acquire) {
+            break
+        }
+        let sl = std.mem.replace(mut slots[i], ConnSlot.empty())
+        dial_slot(
+            mut poll, mut sl, i, target, wire_req, single_len, pipeline, timeout_ns,
+            mut sum, mut delta, live, init_rec, mut quota_left, use_quota,
+        )
+        slots[i] = move sl
+    }
+
+    loop {
+        let now_ns = std.sys.Clock.now()
+        let time_done = end_ns > 0u64 && now_ns >= end_ns
+        let stopped = stop_flag.load(.Acquire)
+
+        if stopped || time_done {
+            break
+        }
+
+        // Check if quota-based run has finished all in-flight slots.
+        if use_quota && quota_left == 0u64 {
+            let any_open = for i in 0u64..n_slots {
+                if slots[i].phase != .Closed {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !any_open {
+                break
+            }
+        }
+
+        let wait_ns = if end_ns > 0u64 && end_ns > now_ns && (end_ns - now_ns) < POLL_SLICE_NS {
+            end_ns - now_ns
+        } else {
+            POLL_SLICE_NS
+        }
+        let wres = try std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))
+        let tick_ns = std.sys.Clock.now()
+        let tick_rec = tick_ns >= record_start_ns
+        let keep_running = !stop_flag.load(.Acquire) && (end_ns == 0u64 || tick_ns < end_ns)
+
+        if wres.is_ok() {
+            for ei in 0u64..ready.len() {
+                let ev = ready[ei]
+                if ev.token.raw == 0u64 {
+                    continue
+                }
+                let idx = ev.token.raw - 1u64
+                if idx >= n_slots {
+                    continue
+                }
+                let sl = std.mem.replace(mut slots[idx], ConnSlot.empty())
+                let dead = ev.hangup || ev.error
+
+                if sl.phase == .Connecting {
+                    if sl.fd >= 0i32 {
+                        let f = std.os.from_raw(sl.fd)
+                        let fin = try std.sys.Net.connect_finish(f)
+                        let _ = std.os.into_raw(move f)
+                        if fin.is_err() || dead {
+                            if tick_rec {
+                                sum.err_connect = sum.err_connect + 1u64
+                                delta.err_total = delta.err_total + 1u64
+                            }
+                            close_slot(mut poll, mut sl, live)
+                        } else if keep_running {
+                            let started_more = start_next_request(
+                                mut poll, mut sl, idx, wire_req, single_len, pipeline, timeout_ns,
+                                mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
+                            )
+                            if !started_more {
+                                close_slot(mut poll, mut sl, live)
+                            }
+                        } else {
+                            close_slot(mut poll, mut sl, live)
+                        }
+                    }
+                } else {
+                    if sl.phase == .Sending && ev.writable {
+                        drive_send(mut poll, mut sl, idx, wire_req, mut sum, mut delta, live, tick_rec)
+                    }
+                    if sl.fd >= 0i32 && (sl.phase == .ReadingHead || sl.phase == .ReadingBody) && (ev.readable || dead) {
+                        let f = std.os.from_raw(sl.fd)
+                        let rr = try std.sys.Net.recv_upto(f, mut sl.rx, RX_CHUNK_BYTES)
+                        let _ = std.os.into_raw(move f)
+                        match rr {
+                            .Ok(n) => {
+                                if n > 0u64 {
+                                    if tick_rec {
+                                        sum.bytes_read = sum.bytes_read + n
+                                        delta.bytes_read = delta.bytes_read + n
+                                    }
+                                    process_rx_buffer(
+                                        mut poll, mut sl, idx, wire_req, single_len, pipeline,
+                                        is_head_req, keep_alive, timeout_ns, false, keep_running,
+                                        mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
+                                    )
+                                } else {
+                                    // Peer closed cleanly (EOF).
+                                    process_rx_buffer(
+                                        mut poll, mut sl, idx, wire_req, single_len, pipeline,
+                                        is_head_req, keep_alive, timeout_ns, true, keep_running,
+                                        mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
+                                    )
+                                }
+                            }
+                            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                                if dead {
+                                    process_rx_buffer(
+                                        mut poll, mut sl, idx, wire_req, single_len, pipeline,
+                                        is_head_req, keep_alive, timeout_ns, true, keep_running,
+                                        mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
+                                    )
+                                }
+                            }
+                            .Err(_) => {
+                                if tick_rec {
+                                    sum.err_reset = sum.err_reset + 1u64
+                                    delta.err_total = delta.err_total + 1u64
+                                }
+                                close_slot(mut poll, mut sl, live)
+                            }
+                        }
+                    }
+                }
+
+                // Reconnect closed slot immediately if run is still active.
+                if sl.phase == .Closed && keep_running && (!use_quota || quota_left > 0u64) {
+                    dial_slot(
+                        mut poll, mut sl, idx, target, wire_req, single_len, pipeline, timeout_ns,
+                        mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
+                    )
+                }
+                slots[idx] = move sl
+            }
+        }
+
+        // Sweep timeouts & retry closed slots every 100 ms.
+        if tick_ns >= next_sweep_ns {
+            next_sweep_ns = tick_ns + SWEEP_INTERVAL_NS
+            for i in 0u64..n_slots {
+                let sl = std.mem.replace(mut slots[i], ConnSlot.empty())
+                if sl.phase != .Closed && sl.deadline_ns > 0u64 && tick_ns >= sl.deadline_ns {
+                    if tick_rec {
+                        sum.err_timeout = sum.err_timeout + 1u64
+                        delta.err_total = delta.err_total + 1u64
+                    }
+                    close_slot(mut poll, mut sl, live)
+                }
+                if sl.phase == .Closed && keep_running && (!use_quota || quota_left > 0u64) {
+                    dial_slot(
+                        mut poll, mut sl, i, target, wire_req, single_len, pipeline, timeout_ns,
+                        mut sum, mut delta, live, tick_rec, mut quota_left, use_quota,
+                    )
+                }
+                slots[i] = move sl
+            }
+        }
+
+        if tick_ns >= next_flush_ns {
+            next_flush_ns = tick_ns + SNAPSHOT_FLUSH_NS
+            flush_delta(mut delta, live)
+        }
+    }
+
+    flush_delta(mut delta, live)
+    for i in 0u64..n_slots {
+        let sl = std.mem.replace(mut slots[i], ConnSlot.empty())
+        close_slot(mut poll, mut sl, live)
+        slots[i] = move sl
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    sum
+}
+
+/// Executes a full multi-worker load test across `plan.workers` threads, setting `finished_flag`
+/// when all workers complete so a coordinator thread (signals / TUI) can poll live counters cleanly.
+pub fn execute_run(
+    plan: RunPlan,
+    stop_flag: std.sync.Atomic<bool>,
+    live: LiveCounters,
+    finished_flag: std.sync.Atomic<bool>,
+) -> RunSummary needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    defer { finished_flag.store(true, .Release) }
+    let conns = if plan.connections == 0u32 { 1u32 } else { plan.connections }
+    let raw_w = if plan.workers == 0u32 { 1u32 } else { plan.workers }
+    let n_workers = if raw_w > conns { conns } else { raw_w }
+    let pipeline = if plan.pipeline == 0u32 { 1u32 } else { plan.pipeline }
+    let single_len = plan.wire_req.len()
+    let wire_batch = if pipeline > 1u32 {
+        h1client.build_pipelined_bytes(plan.wire_req.view_of(), pipeline)
+    } else {
+        let copy = std.bytes.Bytes.with_capacity(single_len)
+        copy.push_bytes(plan.wire_req.view_of())
+        copy
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let record_start_ns = start_ns + plan.warmup_ms * 1_000_000u64
+    let use_quota = plan.max_requests > 0u64
+    let end_ns = if plan.duration_ms > 0u64 {
+        record_start_ns + plan.duration_ms * 1_000_000u64
+    } else {
+        0u64
+    }
+    let timeout_ns = plan.timeout_ms * 1_000_000u64
+
+    let base_c = conns / n_workers
+    let extra_c = conns % n_workers
+    let nw64 = n_workers.to_u64()
+    let base_q = plan.max_requests / nw64
+    let extra_q = plan.max_requests % nw64
+
+    let merged = scope {
+        let tasks: Vec<std.tasks.Task<RunSummary, std.sys.IoError>> = []
+        for wi in 0u32..n_workers {
+            let wc = base_c + (if wi < extra_c { 1u32 } else { 0u32 })
+            let wq = base_q + (if wi.to_u64() < extra_q { 1u64 } else { 0u64 })
+            let t = fork {
+                run_worker(
+                    plan.target,
+                    wire_batch,
+                    single_len,
+                    plan.is_head_req,
+                    plan.keep_alive,
+                    pipeline,
+                    wc,
+                    record_start_ns,
+                    end_ns,
+                    timeout_ns,
+                    wq,
+                    use_quota,
+                    stop_flag,
+                    live,
+                )?
+            }
+            tasks.push(move t)
+        }
+
+        let agg = RunSummary.empty()
+        for t in move tasks {
+            if std.tasks.Task.join(move t) is .Ok(ws) {
+                agg.merge(ws)
+            }
+        }
+        agg
+    }
+
+    let finish_ns = std.sys.Clock.now()
+    merged.elapsed_ns = if finish_ns > record_start_ns { finish_ns - record_start_ns } else { 1u64 }
+    merged
+}

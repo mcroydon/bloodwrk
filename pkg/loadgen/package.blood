@@ -1,0 +1,11 @@
+Package {
+    name: "loadgen"
+    version: "0.1.0"
+    caps: [.Clock, .Net]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
+    deps: [
+        Dep { name: "stats" }
+        Dep { name: "h1client" }
+        Dep { name: "scenario" }
+    ]
+}
