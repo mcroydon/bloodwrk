@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-25
+
+Built and verified on **Blood `0.0.23`**.
+
+### Added
+- **Open-loop constant-rate pacing (`-q` / `--rate`) & Coordinated Omission correction (`--latency-correction`)**: Deterministic `stats.RatePacer` schedules virtual arrival times per worker (supporting `k` suffixes like `-q 20k`), transitions idle keep-alive sockets to `.Idle` without polling churn, resets anchor cleanly after `--warmup`, and optionally measures latency from scheduled arrival time to expose server stalls.
+- **Exact per-status-code breakdown & TTFB HDR histogram (`pkg/loadgen`, `app`)**: Flat 600-entry O(1) status counter array (`[200]`, `[201]`, `[404]`, `[503]`, plus `"status_codes"` in JSON) and dedicated `ttfb_hist` HDR histogram (`TTFB (P50/99)` in text and `"ttfb_us"` in JSON).
+- **Weighted multi-endpoint TOML scenarios (`-s` / `--scenario`)**: Pure sans-I/O `pkg/scenario` TOML loader (`examples/workload.toml`) supporting up to 64 weighted `[[requests]]` entries (different methods, paths, headers, and bodies) pre-compiled into zero-allocation wire buffers per worker, with CLI flags overriding scenario defaults.
+- **JSON baseline regression diffing (`--baseline`)**: Compares current RPS/P50/P95/P99 against a saved `bloodwrk -o json` baseline (`Baseline comparison` table) and enforces `--max-rps-drop-pct` and `--max-p99-reg-pct` CI gates (exit code `2`).
+- **Animated README TUI demo (`docs/demo.svg`)**: Lightweight pure-CSS vector animation of the live `pkg/tui` dashboard and final HDR latency report.
+
 ## [0.1.0] — 2026-12-25
 
 Initial release built and verified on **Blood `0.0.23`**.

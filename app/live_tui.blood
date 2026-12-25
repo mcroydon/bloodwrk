@@ -159,7 +159,7 @@ pub fn draw_live_ui(st: LiveUiState, mut v: tui.View<UiMsg>) {
             padding: tui.Insets.xy(1u8, 0u8),
         }) { mut v =>
             v.row(tui.Box { gap: 2u8, width: .Fill }) { mut v =>
-                v.text("bloodwrk 0.1.0", tui.TextOptions { foreground: th.title.foreground, bold: true })
+                v.text("bloodwrk ${VERSION}", tui.TextOptions { foreground: th.title.foreground, bold: true })
                 v.text_untrusted(st.target_label, tui.TextOptions { foreground: th.accent.foreground })
             }
             v.text("c=${st.conns} t=${st.workers} pipe=${st.pipeline}", tui.TextOptions { foreground: th.quiet.foreground })
@@ -362,7 +362,7 @@ test "pkg/tui TestApp renders bloodwrk live dashboard cleanly" {
 
     let app = tui.TestApp.new<UiMsg>(100u16, 24u16)
     let _ = app.draw { mut v => draw_live_ui(st, mut v) }
-    assert app.contains("bloodwrk 0.1.0")
+    assert app.contains("bloodwrk ${VERSION}")
     assert app.contains("http://127.0.0.1:8080/ok")
     assert app.contains("120000")
     assert app.contains("RPS TREND")

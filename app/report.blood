@@ -203,7 +203,7 @@ pub fn format_json_report(target_label: str, conns: u32, workers: u32, pipeline:
     let p9999 = s.hist.percentile_us(9999u64)
 
     let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"version\":\"0.1.0\",\"target\":\"")
+    out.push_str("{\"version\":\"${VERSION}\",\"target\":\"")
     out.push_str(esc_target)
     out.push_str("\",\"connections\":")
     out.push_u64(conns.to_u64())

@@ -1,0 +1,254 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 460" width="820" height="460" role="img" aria-label="bloodwrk live TUI and HDR latency report animation">
+  <style>
+    .bg { fill: #0d1117; }
+    .chrome { fill: #161b22; }
+    .border-win { fill: none; stroke: #30363d; stroke-width: 1.5; }
+    .dot-r { fill: #ff5f56; }
+    .dot-y { fill: #ffbd2e; }
+    .dot-g { fill: #27c93f; }
+    text {
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      font-size: 13px;
+      white-space: pre;
+    }
+    .title { fill: #8b949e; font-size: 12px; }
+    .fg { fill: #e6edf3; }
+    .quiet { fill: #8b949e; }
+    .accent { fill: #58a6ff; }
+    .ok { fill: #3fb950; }
+    .warn { fill: #d29922; }
+    .bold { font-weight: 700; }
+    .box { fill: none; stroke: #30363d; stroke-width: 1; }
+
+    /* 10s looping 6-frame timeline: 5 live TUI frames (0-65%) + final HDR report (65-100%) */
+    .f1 { opacity: 0; animation: k1 10s infinite; }
+    .f2 { opacity: 0; animation: k2 10s infinite; }
+    .f3 { opacity: 0; animation: k3 10s infinite; }
+    .f4 { opacity: 0; animation: k4 10s infinite; }
+    .f5 { opacity: 0; animation: k5 10s infinite; }
+    .f6 { opacity: 0; animation: k6 10s infinite; }
+
+    @keyframes k1 { 0%, 12.9% { opacity: 1; } 13%, 100% { opacity: 0; } }
+    @keyframes k2 { 0%, 12.9% { opacity: 0; } 13%, 25.9% { opacity: 1; } 26%, 100% { opacity: 0; } }
+    @keyframes k3 { 0%, 25.9% { opacity: 0; } 26%, 38.9% { opacity: 1; } 39%, 100% { opacity: 0; } }
+    @keyframes k4 { 0%, 38.9% { opacity: 0; } 39%, 51.9% { opacity: 1; } 52%, 100% { opacity: 0; } }
+    @keyframes k5 { 0%, 51.9% { opacity: 0; } 52%, 64.9% { opacity: 1; } 65%, 100% { opacity: 0; } }
+    @keyframes k6 { 0%, 64.9% { opacity: 0; } 65%, 99.9% { opacity: 1; } 100% { opacity: 0; } }
+  </style>
+
+  <!-- Terminal Window Frame -->
+  <rect x="1" y="1" width="818" height="458" rx="10" class="bg"/>
+  <path d="M1 11 a10 10 0 0 1 10 -10 h798 a10 10 0 0 1 10 10 v24 h-818 z" class="chrome"/>
+  <rect x="1" y="1" width="818" height="458" rx="10" class="border-win"/>
+  <circle cx="20" cy="18" r="5.5" class="dot-r"/>
+  <circle cx="38" cy="18" r="5.5" class="dot-y"/>
+  <circle cx="56" cy="18" r="5.5" class="dot-g"/>
+  <text x="410" y="22" text-anchor="middle" class="title">bloodwrk -c 32 -t 4 -d 10s http://127.0.0.1:8080/ok</text>
+
+  <!-- Shared TUI Chrome for Frames 1-5 -->
+  <g class="f1">
+    <rect x="18" y="48" width="784" height="34" rx="4" class="box"/>
+    <text x="30" y="70" class="fg bold">bloodwrk 0.2.0</text>
+    <text x="165" y="70" class="accent">http://127.0.0.1:8080/ok</text>
+    <text x="655" y="70" class="quiet">c=32 t=4 pipe=1</text>
+
+    <rect x="18" y="92" width="784" height="58" rx="4" class="box"/>
+    <text x="30" y="114" class="quiet">PROGRESS  20%  (2.00 s / 10.00 s)</text>
+    <text x="30" y="136" class="ok bold">[■■■■■■■■                                ]</text>
+
+    <rect x="18" y="160" width="784" height="122" rx="4" class="box"/>
+    <text x="30" y="184" class="quiet">LIVE RPS</text>
+    <text x="30" y="204" class="accent bold">114280</text>
+    <text x="225" y="184" class="quiet">COMPLETED</text>
+    <text x="225" y="204" class="ok bold">228560</text>
+    <text x="420" y="184" class="quiet">MEAN LATENCY</text>
+    <text x="420" y="204" class="fg bold">274 us</text>
+    <text x="615" y="184" class="quiet">THROUGHPUT</text>
+    <text x="615" y="204" class="accent bold">12.96 MiB/s</text>
+
+    <text x="30" y="242" class="quiet">2xx OK</text>
+    <text x="30" y="262" class="ok bold">228560</text>
+    <text x="225" y="242" class="quiet">3xx / 4xx</text>
+    <text x="225" y="262" class="fg bold">0 / 0</text>
+    <text x="420" y="242" class="quiet">5xx / ERR</text>
+    <text x="420" y="262" class="quiet bold">0 / 0</text>
+    <text x="615" y="242" class="quiet">ACTIVE CONNS</text>
+    <text x="615" y="262" class="quiet bold">32</text>
+
+    <rect x="18" y="294" width="784" height="72" rx="4" class="box"/>
+    <text x="30" y="320" class="accent">RPS TREND  ▅▆▇▇█▇▇</text>
+    <text x="30" y="348" class="ok">LAT TREND  ▅▄▃▃▂▃▃</text>
+
+    <text x="22" y="438" class="quiet">Keys: [q] / [Ctrl-C] stop early &amp; print full HDR report</text>
+  </g>
+
+  <g class="f2">
+    <rect x="18" y="48" width="784" height="34" rx="4" class="box"/>
+    <text x="30" y="70" class="fg bold">bloodwrk 0.2.0</text>
+    <text x="165" y="70" class="accent">http://127.0.0.1:8080/ok</text>
+    <text x="655" y="70" class="quiet">c=32 t=4 pipe=1</text>
+
+    <rect x="18" y="92" width="784" height="58" rx="4" class="box"/>
+    <text x="30" y="114" class="quiet">PROGRESS  40%  (4.00 s / 10.00 s)</text>
+    <text x="30" y="136" class="ok bold">[■■■■■■■■■■■■■■■■                        ]</text>
+
+    <rect x="18" y="160" width="784" height="122" rx="4" class="box"/>
+    <text x="30" y="184" class="quiet">LIVE RPS</text>
+    <text x="30" y="204" class="accent bold">118940</text>
+    <text x="225" y="184" class="quiet">COMPLETED</text>
+    <text x="225" y="204" class="ok bold">466440</text>
+    <text x="420" y="184" class="quiet">MEAN LATENCY</text>
+    <text x="420" y="204" class="fg bold">264 us</text>
+    <text x="615" y="184" class="quiet">THROUGHPUT</text>
+    <text x="615" y="204" class="accent bold">13.49 MiB/s</text>
+
+    <text x="30" y="242" class="quiet">2xx OK</text>
+    <text x="30" y="262" class="ok bold">466440</text>
+    <text x="225" y="242" class="quiet">3xx / 4xx</text>
+    <text x="225" y="262" class="fg bold">0 / 0</text>
+    <text x="420" y="242" class="quiet">5xx / ERR</text>
+    <text x="420" y="262" class="quiet bold">0 / 0</text>
+    <text x="615" y="242" class="quiet">ACTIVE CONNS</text>
+    <text x="615" y="262" class="quiet bold">32</text>
+
+    <rect x="18" y="294" width="784" height="72" rx="4" class="box"/>
+    <text x="30" y="320" class="accent">RPS TREND  ▅▆▇▇█▇▇▇██▇███</text>
+    <text x="30" y="348" class="ok">LAT TREND  ▅▄▃▃▂▃▃▃▂▂▃▂▂▂</text>
+
+    <text x="22" y="438" class="quiet">Keys: [q] / [Ctrl-C] stop early &amp; print full HDR report</text>
+  </g>
+
+  <g class="f3">
+    <rect x="18" y="48" width="784" height="34" rx="4" class="box"/>
+    <text x="30" y="70" class="fg bold">bloodwrk 0.2.0</text>
+    <text x="165" y="70" class="accent">http://127.0.0.1:8080/ok</text>
+    <text x="655" y="70" class="quiet">c=32 t=4 pipe=1</text>
+
+    <rect x="18" y="92" width="784" height="58" rx="4" class="box"/>
+    <text x="30" y="114" class="quiet">PROGRESS  60%  (6.00 s / 10.00 s)</text>
+    <text x="30" y="136" class="ok bold">[■■■■■■■■■■■■■■■■■■■■■■■■                ]</text>
+
+    <rect x="18" y="160" width="784" height="122" rx="4" class="box"/>
+    <text x="30" y="184" class="quiet">LIVE RPS</text>
+    <text x="30" y="204" class="accent bold">117520</text>
+    <text x="225" y="184" class="quiet">COMPLETED</text>
+    <text x="225" y="204" class="ok bold">701480</text>
+    <text x="420" y="184" class="quiet">MEAN LATENCY</text>
+    <text x="420" y="204" class="fg bold">267 us</text>
+    <text x="615" y="184" class="quiet">THROUGHPUT</text>
+    <text x="615" y="204" class="accent bold">13.33 MiB/s</text>
+
+    <text x="30" y="242" class="quiet">2xx OK</text>
+    <text x="30" y="262" class="ok bold">701480</text>
+    <text x="225" y="242" class="quiet">3xx / 4xx</text>
+    <text x="225" y="262" class="fg bold">0 / 0</text>
+    <text x="420" y="242" class="quiet">5xx / ERR</text>
+    <text x="420" y="262" class="quiet bold">0 / 0</text>
+    <text x="615" y="242" class="quiet">ACTIVE CONNS</text>
+    <text x="615" y="262" class="quiet bold">32</text>
+
+    <rect x="18" y="294" width="784" height="72" rx="4" class="box"/>
+    <text x="30" y="320" class="accent">RPS TREND  ▅▆▇▇█▇▇▇██▇███▇█▇███▇</text>
+    <text x="30" y="348" class="ok">LAT TREND  ▅▄▃▃▂▃▃▃▂▂▃▂▂▂▃▂▃▂▂▂▃</text>
+
+    <text x="22" y="438" class="quiet">Keys: [q] / [Ctrl-C] stop early &amp; print full HDR report</text>
+  </g>
+
+  <g class="f4">
+    <rect x="18" y="48" width="784" height="34" rx="4" class="box"/>
+    <text x="30" y="70" class="fg bold">bloodwrk 0.2.0</text>
+    <text x="165" y="70" class="accent">http://127.0.0.1:8080/ok</text>
+    <text x="655" y="70" class="quiet">c=32 t=4 pipe=1</text>
+
+    <rect x="18" y="92" width="784" height="58" rx="4" class="box"/>
+    <text x="30" y="114" class="quiet">PROGRESS  80%  (8.00 s / 10.00 s)</text>
+    <text x="30" y="136" class="ok bold">[■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■        ]</text>
+
+    <rect x="18" y="160" width="784" height="122" rx="4" class="box"/>
+    <text x="30" y="184" class="quiet">LIVE RPS</text>
+    <text x="30" y="204" class="accent bold">119110</text>
+    <text x="225" y="184" class="quiet">COMPLETED</text>
+    <text x="225" y="204" class="ok bold">939700</text>
+    <text x="420" y="184" class="quiet">MEAN LATENCY</text>
+    <text x="420" y="204" class="fg bold">263 us</text>
+    <text x="615" y="184" class="quiet">THROUGHPUT</text>
+    <text x="615" y="204" class="accent bold">13.51 MiB/s</text>
+
+    <text x="30" y="242" class="quiet">2xx OK</text>
+    <text x="30" y="262" class="ok bold">939700</text>
+    <text x="225" y="242" class="quiet">3xx / 4xx</text>
+    <text x="225" y="262" class="fg bold">0 / 0</text>
+    <text x="420" y="242" class="quiet">5xx / ERR</text>
+    <text x="420" y="262" class="quiet bold">0 / 0</text>
+    <text x="615" y="242" class="quiet">ACTIVE CONNS</text>
+    <text x="615" y="262" class="quiet bold">32</text>
+
+    <rect x="18" y="294" width="784" height="72" rx="4" class="box"/>
+    <text x="30" y="320" class="accent">RPS TREND  ▅▆▇▇█▇▇▇██▇███▇█▇███▇██▇███▇</text>
+    <text x="30" y="348" class="ok">LAT TREND  ▅▄▃▃▂▃▃▃▂▂▃▂▂▂▃▂▃▂▂▂▃▂▂▃▂▂▂▃</text>
+
+    <text x="22" y="438" class="quiet">Keys: [q] / [Ctrl-C] stop early &amp; print full HDR report</text>
+  </g>
+
+  <g class="f5">
+    <rect x="18" y="48" width="784" height="34" rx="4" class="box"/>
+    <text x="30" y="70" class="fg bold">bloodwrk 0.2.0</text>
+    <text x="165" y="70" class="accent">http://127.0.0.1:8080/ok</text>
+    <text x="655" y="70" class="quiet">c=32 t=4 pipe=1</text>
+
+    <rect x="18" y="92" width="784" height="58" rx="4" class="box"/>
+    <text x="30" y="114" class="quiet">PROGRESS  100%  (10.00 s / 10.00 s)</text>
+    <text x="30" y="136" class="ok bold">[■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■]</text>
+
+    <rect x="18" y="160" width="784" height="122" rx="4" class="box"/>
+    <text x="30" y="184" class="quiet">LIVE RPS</text>
+    <text x="30" y="204" class="accent bold">117840</text>
+    <text x="225" y="184" class="quiet">COMPLETED</text>
+    <text x="225" y="204" class="ok bold">1178402</text>
+    <text x="420" y="184" class="quiet">MEAN LATENCY</text>
+    <text x="420" y="204" class="fg bold">265 us</text>
+    <text x="615" y="184" class="quiet">THROUGHPUT</text>
+    <text x="615" y="204" class="accent bold">13.37 MiB/s</text>
+
+    <text x="30" y="242" class="quiet">2xx OK</text>
+    <text x="30" y="262" class="ok bold">1178402</text>
+    <text x="225" y="242" class="quiet">3xx / 4xx</text>
+    <text x="225" y="262" class="fg bold">0 / 0</text>
+    <text x="420" y="242" class="quiet">5xx / ERR</text>
+    <text x="420" y="262" class="quiet bold">0 / 0</text>
+    <text x="615" y="242" class="quiet">ACTIVE CONNS</text>
+    <text x="615" y="262" class="quiet bold">32</text>
+
+    <rect x="18" y="294" width="784" height="72" rx="4" class="box"/>
+    <text x="30" y="320" class="accent">RPS TREND  ▅▆▇▇█▇▇▇██▇███▇█▇███▇██▇███▇██▇███▇█</text>
+    <text x="30" y="348" class="ok">LAT TREND  ▅▄▃▃▂▃▃▃▂▂▃▂▂▂▃▂▃▂▂▂▃▂▂▃▂▂▂▃▂▂▃▂▂▂▃▂</text>
+
+    <text x="22" y="438" class="quiet">Keys: [q] / [Ctrl-C] stop early &amp; print full HDR report</text>
+  </g>
+
+  <!-- Frame 6: Final HDR Summary Report printed to scrollback -->
+  <g class="f6">
+    <text x="24" y="60" class="accent bold">Summary (http://127.0.0.1:8080/ok | c=32 t=4):</text>
+    <text x="24" y="80" class="fg">  Success rate:  <tspan class="ok bold">100.00%</tspan> (1178402 ok, 0 err)</text>
+    <text x="24" y="98" class="fg">  Total time:    10.00 s</text>
+    <text x="24" y="116" class="fg">  Requests/sec:  <tspan class="accent bold">117840.20</tspan></text>
+    <text x="24" y="134" class="fg">  Throughput:    13.37 MiB/s read (32 connects)</text>
+    <text x="24" y="152" class="fg">  Average:       265 us (stddev 68 us)  |  TTFB (P50/99): <tspan class="ok">238 us / 489 us</tspan></text>
+
+    <text x="24" y="182" class="accent bold">Latency distribution:</text>
+    <text x="24" y="202" class="fg">  10% in 208 us   50% in <tspan class="ok bold">261 us</tspan>   90% in 357 us   99% in <tspan class="warn bold">527 us</tspan>   99.9% in 803 us</text>
+
+    <text x="24" y="232" class="accent bold">Response time histogram:</text>
+    <text x="24" y="252" class="fg">     233 us [   318420] |<tspan class="ok">■■■■■■■■■■■■</tspan></text>
+    <text x="24" y="270" class="fg">     387 us [   798510] |<tspan class="ok">■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■</tspan></text>
+    <text x="24" y="288" class="fg">     541 us [    48120] |<tspan class="ok">■■</tspan></text>
+    <text x="24" y="306" class="fg">     695 us [     9240] |<tspan class="ok">■</tspan></text>
+    <text x="24" y="324" class="fg">     849 us [     3180] |<tspan class="ok">■</tspan></text>
+    <text x="24" y="342" class="fg">    1.00 ms [      932] |<tspan class="ok">■</tspan></text>
+
+    <text x="24" y="372" class="accent bold">Status code distribution:</text>
+    <text x="24" y="392" class="ok">  [200]  1178402 responses</text>
+
+    <text x="24" y="422" class="quiet">Baseline comparison:  RPS <tspan class="ok">+4.20%</tspan>  |  P50 <tspan class="ok">-3.10%</tspan>  |  P99 <tspan class="ok">-5.80%</tspan></text>
+  </g>
+</svg>
