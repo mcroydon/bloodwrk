@@ -8,7 +8,7 @@
 ///   `record()` and lock-free `merge()` across reactor threads.
 namespace stats
 
-pub const VERSION: str = "0.2.1"
+pub const VERSION: str = "0.3.0"
 
 pub const TOTAL_BUCKETS: u64 = 2816u64
 pub const MAX_TRACKABLE_US: u64 = 268_435_455u64 // (1 << 28) - 1 (~268.4 seconds)

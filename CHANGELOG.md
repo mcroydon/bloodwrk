@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-26
+
+Built and verified on **Blood `0.0.24`**.
+
+### Changed
+- **Blood `0.0.24` toolchain & dependency upgrade**: Updated `workspace.blood`, all 7 locked dependencies in `package.lock`, and SHA-pinned `setup-blood` workflows (`ci.yml`, `release.yml`) to Blood `0.0.24` (`41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`).
+- **API & lint refinements for `0.0.24` (`pkg/loadgen`, `pkg/h1client`, `app`)**: Removed unused `fails { std.sys.IoError }` from `loadgen.execute_run`, `execute_headless`, and `execute_with_tui`; derived `Copy` on `BaselineLatency` and `BaselineReport`; and added explicit assertion to `h1client.fuzz` to maintain zero workspace `blood lint` findings.
+
 ## [0.2.1] — 2026-12-25
 
 Built and verified on **Blood `0.0.23`**.
