@@ -4,7 +4,7 @@
 /// reactor, HTTP/1.1 pipelining, Unix domain sockets, live `pkg/tui` dashboard, and JSON/CSV CI gates.
 namespace bloodwrk
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.2.1"
 
 @derive(Eq, Show, Copy)
 pub enum OutputFormat {

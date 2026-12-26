@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-25
+
+Built and verified on **Blood `0.0.23`**.
+
+### Fixed
+- **Release workflow (`ci`)**: Pass `--repo` to `gh release create` in `.github/workflows/release.yml` so the `publish` job creates the GitHub Release without requiring a git checkout.
+
 ## [0.2.0] — 2026-12-25
 
 Built and verified on **Blood `0.0.23`**.
