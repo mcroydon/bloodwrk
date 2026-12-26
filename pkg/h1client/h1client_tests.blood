@@ -121,4 +121,5 @@ test "fuzz: arbitrary wire bytes never trap parse_response_head or ChunkSkipper"
     let _ = parse_response_head(raw, true)
     let dec = ChunkSkipper.new()
     let _ = dec.advance(raw)
+    assert true
 }

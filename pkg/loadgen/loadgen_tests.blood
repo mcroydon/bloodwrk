@@ -130,12 +130,12 @@ test "end-to-end loadgen completes exact fixed request count over keep-alive and
                 timeout_ms: 2000u64,
             }
             let done1 = std.sync.Atomic.new(false)
-            let res = try execute_run(plan, run_stop1, live1, done1)
+            let res = execute_run(plan, run_stop1, live1, done1)
             srv_stop1.store(true, .Release)
             let _ = std.tasks.Task.join_ok(move t_srv)
             move res
         }
-        let sum1 = res1?
+        let sum1 = res1
         assert sum1.completed == 400u64
         assert sum1.status_2xx == 400u64
         assert sum1.status_codes[200u64] == 400u64
@@ -167,12 +167,12 @@ test "end-to-end loadgen completes exact fixed request count over keep-alive and
                 timeout_ms: 2000u64,
             }
             let done2 = std.sync.Atomic.new(false)
-            let res = try execute_run(plan, run_stop2, live2, done2)
+            let res = execute_run(plan, run_stop2, live2, done2)
             srv_stop2.store(true, .Release)
             let _ = std.tasks.Task.join_ok(move t_srv)
             move res
         }
-        let sum2 = res2?
+        let sum2 = res2
         assert sum2.completed == 100u64
         assert sum2.status_2xx == 100u64
         assert sum2.total_errors() == 0u64
@@ -205,12 +205,12 @@ test "end-to-end open-loop -q rate pacing limits RPS accurately with latency cor
                 latency_correction: true,
             }
             let done = std.sync.Atomic.new(false)
-            let r = try execute_run(plan, run_stop, live, done)
+            let r = execute_run(plan, run_stop, live, done)
             srv_stop.store(true, .Release)
             let _ = std.tasks.Task.join_ok(move t_srv)
             move r
         }
-        let sum = res?
+        let sum = res
         // 200 RPS over 0.4s -> ~80 requests (generous 40..130 bounds for CI jitter, far below unpaced 50k+).
         assert sum.completed >= 40u64 && sum.completed <= 130u64
         assert sum.status_2xx == sum.completed
@@ -331,12 +331,12 @@ test "end-to-end weighted multi-endpoint scenario delivers exact 3:1 traffic rat
                 timeout_ms: 2000u64,
             }
             let done = std.sync.Atomic.new(false)
-            let r = try execute_run(plan, run_stop, live, done)
+            let r = execute_run(plan, run_stop, live, done)
             srv_stop.store(true, .Release)
             let _ = std.tasks.Task.join_ok(move t_srv)
             move r
         }
-        let sum = res?
+        let sum = res
         assert sum.completed == 80u64
         assert sum.status_codes[200u64] == 60u64
         assert sum.status_codes[201u64] == 20u64

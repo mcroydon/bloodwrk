@@ -411,10 +411,10 @@ pub fn main() -> u8 needs {
         let summary = provide { std.tasks.PoolTasks } {
             if use_tui {
                 provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
-                    execute_with_tui(plan, target_label, stop_flag, live, signals)?
+                    execute_with_tui(plan, target_label, stop_flag, live, signals)
                 }
             } else {
-                execute_headless(plan, stop_flag, live, signals)?
+                execute_headless(plan, stop_flag, live, signals)
             }
         }
 

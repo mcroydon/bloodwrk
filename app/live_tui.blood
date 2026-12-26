@@ -238,7 +238,7 @@ pub fn execute_with_tui(
     terminal.TermWakeCtlSys,
     std.os.Libc,
     std.os.ExitCleanup,
-} fails { std.sys.IoError } {
+} {
     let finished = std.sync.Atomic.new(false)
     let run_cfg = tui.RunConfig {
         alt_screen: true,
@@ -251,14 +251,14 @@ pub fn execute_with_tui(
     let host = tui.open_host(run_cfg)
     if !host.is_tty() {
         let _ = host.close()
-        return execute_headless(plan, stop_flag, live, signals)?
+        return execute_headless(plan, stop_flag, live, signals)
     }
     defer { let _ = host.close() }
 
     let wch = terminal.WakeChannel.open()
     defer { wch.close() }
     if !wch.is_open() {
-        return execute_headless(plan, stop_flag, live, signals)?
+        return execute_headless(plan, stop_flag, live, signals)
     }
 
     let caps = terminal.caps_from_env()
@@ -276,7 +276,7 @@ pub fn execute_with_tui(
 
     scope {
         let run_task = fork {
-            loadgen.execute_run(plan, stop_flag, live, finished)?
+            loadgen.execute_run(plan, stop_flag, live, finished)
         }
         while !finished.load(.Acquire) {
             let now_ns = std.sys.Clock.now()
@@ -315,7 +315,7 @@ pub fn execute_with_tui(
                 let _ = rt.flush(mut host)
             }
         }
-        std.tasks.Task.join(move run_task)?
+        std.tasks.Task.join_ok(move run_task)
     }
 }
 
@@ -332,11 +332,11 @@ pub fn execute_headless(
     std.sys.Clock,
     std.sys.Signals,
     std.tasks.Tasks,
-} fails { std.sys.IoError } {
+} {
     let finished = std.sync.Atomic.new(false)
     scope {
         let run_task = fork {
-            loadgen.execute_run(plan, stop_flag, live, finished)?
+            loadgen.execute_run(plan, stop_flag, live, finished)
         }
         while !finished.load(.Acquire) {
             let sig = std.sys.Signals.wait(signals, .Some(50_000_000u64)) ?? .None
@@ -345,7 +345,7 @@ pub fn execute_headless(
                 break
             }
         }
-        std.tasks.Task.join(move run_task)?
+        std.tasks.Task.join_ok(move run_task)
     }
 }
 

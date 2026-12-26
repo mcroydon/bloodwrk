@@ -1,7 +1,7 @@
 /// JSON baseline diffing and CI regression gates (`--baseline prev.json`) for `bloodwrk`.
 namespace bloodwrk
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct BaselineLatency {
     pub p50: u64 = 0u64
     pub p95: u64 = 0u64
@@ -9,7 +9,7 @@ pub struct BaselineLatency {
     pub max: u64 = 0u64
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct BaselineReport {
     pub rps: f64 = 0.0
     pub completed: u64 = 0u64

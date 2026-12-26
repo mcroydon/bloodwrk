@@ -1080,7 +1080,7 @@ pub fn execute_run(
     stop_flag: std.sync.Atomic<bool>,
     live: LiveCounters,
     finished_flag: std.sync.Atomic<bool>,
-) -> RunSummary needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> RunSummary needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     defer { finished_flag.store(true, .Release) }
     let conns = if plan.connections == 0u32 { 1u32 } else { plan.connections }
     let raw_w = if plan.workers == 0u32 { 1u32 } else { plan.workers }
