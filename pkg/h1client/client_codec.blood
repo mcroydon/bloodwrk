@@ -7,7 +7,7 @@
 /// - Zero runtime traps on arbitrary/hostile wire bytes (guarded bounds & checked arithmetic).
 namespace h1client
 
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.3.1"
 pub const MAX_RESP_HEAD_BYTES: u64 = 65_536u64
 pub const MAX_CHUNK_SIZE: u64 = 1_125_899_906_842_624u64 // 1 PiB cap (prevents u64 overflow)
 
@@ -227,7 +227,7 @@ pub fn build_request_bytes(
         out.push_str("\r\n")
     }
     if !has_ua {
-        out.push_str("User-Agent: bloodwrk/0.3.0\r\n")
+        out.push_str("User-Agent: bloodwrk/0.3.1\r\n")
     }
     for i in 0u64..headers.len() {
         let h = headers[i]

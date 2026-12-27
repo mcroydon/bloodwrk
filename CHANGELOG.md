@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] — 2026-12-27
+
+Built and verified on **Blood `0.0.25`**.
+
+### Changed
+- **Blood `0.0.25` toolchain & dependency upgrade**: Updated `workspace.blood`, locked dependencies in `package.lock`, and SHA-pinned `setup-blood` workflows (`ci.yml`, `release.yml`) to Blood `0.0.25` (`427981f4d5a53da52eaa1f70b75170bd23c2de46`).
+
 ## [0.3.0] — 2026-12-26
 
 Built and verified on **Blood `0.0.24`**.
