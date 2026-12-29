@@ -122,7 +122,7 @@ pub fn LiveUiState.sample(mut st: LiveUiState, live: loadgen.LiveCounters, elaps
     }
 }
 
-priv fn draw_kpi(mut v: tui.View<UiMsg>, label: str, val: str, fg: tui.Color) {
+priv fn draw_kpi(mut v: tui.View<UiMsg>, label: str, val: str, fg: ui.tokens.PackedColor) {
     let th = v.theme()
     v.col(tui.Box { width: .Fill }) { mut v =>
         v.text(label, tui.TextOptions { foreground: th.quiet.foreground })

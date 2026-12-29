@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-12-28
+
+Built and verified on **Blood `0.0.26`**.
+
+### Changed
+- **Blood `0.0.26` toolchain & dependency upgrade**: Updated `workspace.blood`, all 7 locked dependencies in `package.lock`, and SHA-pinned `setup-blood` workflows (`ci.yml`, `release.yml`) to Blood `0.0.26` (`5e39bf1df33b6f948a10ad29dc8060682bf0233d`).
+- **TUI API update (`app/live_tui.blood`)**: Updated `tui.Color` to `ui.tokens.PackedColor` for Blood `0.0.26` compatibility (`19/19` tests passing, `0` lint findings).
+
 ## [0.3.1] — 2026-12-27
 
 Built and verified on **Blood `0.0.25`**.

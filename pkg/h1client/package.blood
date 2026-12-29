@@ -1,6 +1,6 @@
 Package {
     name: "h1client"
-    version: "0.3.1"
+    version: "0.3.2"
     caps: []
     test_caps: []
 }

@@ -1,7 +1,7 @@
 /// Pure sans-I/O (`caps: []`, zero `unsafe`) target, duration, header, and CI threshold parsing for `bloodwrk`.
 namespace scenario
 
-pub const VERSION: str = "0.3.1"
+pub const VERSION: str = "0.3.2"
 pub const MAX_DURATION_MS: u64 = 86_400_000u64 // 24 hours (prevents u64 ns overflow)
 
 /// Configuration or CLI argument validation error.
