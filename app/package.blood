@@ -1,6 +1,6 @@
 Package {
     name: "bloodwrk"
-    version: "0.3.2"
+    version: "0.3.3"
     entry: "bloodwrk.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
