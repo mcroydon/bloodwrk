@@ -106,7 +106,7 @@ priv fn bind_ephemeral() -> (u16, i32) needs { std.sys.Net } fails { std.sys.IoE
 }
 
 test "end-to-end loadgen completes exact fixed request count over keep-alive and chunked responses" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         // 1. Fixed Content-Length + pipelining depth 4 across 2 workers (exact 400 requests).
         let (port1, raw1) = bind_ephemeral()?
         let srv_stop1 = std.sync.Atomic.new(false)
@@ -180,7 +180,7 @@ test "end-to-end loadgen completes exact fixed request count over keep-alive and
 }
 
 test "end-to-end open-loop -q rate pacing limits RPS accurately with latency correction" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         let (port, raw) = bind_ephemeral()?
         let srv_stop = std.sync.Atomic.new(false)
         let run_stop = std.sync.Atomic.new(false)
@@ -303,7 +303,7 @@ priv fn run_status_router_server(raw_listener: i32, stop: std.sync.Atomic<bool>)
 }
 
 test "end-to-end weighted multi-endpoint scenario delivers exact 3:1 traffic ratio" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         let (port, raw) = bind_ephemeral()?
         let srv_stop = std.sync.Atomic.new(false)
         let run_stop = std.sync.Atomic.new(false)

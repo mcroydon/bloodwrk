@@ -1,11 +1,13 @@
 Package {
     name: "loadgen"
-    version: "0.3.2"
-    caps: [.Clock, .Net]
-    test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
+    version: "0.3.4"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "stats" }
         Dep { name: "h1client" }
         Dep { name: "scenario" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

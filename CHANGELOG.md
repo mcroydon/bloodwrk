@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.4] — 2026-12-30
+
+Built and verified on **Blood `0.0.28`**.
+
+### Added
+- **Statically-Linked AWS-LC TLS 1.3 (`https://`, `--ca-cert`) & Multiplexed HTTP/2 (`--http2`, `--max-streams`) (`pkg/loadgen/h2_engine.blood`, `pkg/scenario`, `app/main.blood`):**
+  - Added `https://` target parsing (`is_tls`, default port 443) and `--ca-cert <PATH>` custom CA PEM verification (defaults to system roots).
+  - Added `--http2` / `--h2` and `--max-streams <M>` (1..256, default 16) supporting ALPN `h2` over AWS-LC TLS 1.3 (`tls.awslc.Live` wired strictly at binary root; `pkg/loadgen` stays FFI-free via `tls.Tls`) as well as cleartext `h2c` prior-knowledge and `https://` HTTP/1.1 keep-alive.
+  - Zero dynamic `libssl` dependencies (`otool -L` links only `libSystem.B.dylib`).
+
 ## [0.3.2] — 2026-12-28
 
 Built and verified on **Blood `0.0.26`**.

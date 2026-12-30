@@ -1,7 +1,7 @@
 /// Pure sans-I/O (`caps: []`, zero `unsafe`) target, duration, header, and CI threshold parsing for `bloodwrk`.
 namespace scenario
 
-pub const VERSION: str = "0.3.2"
+pub const VERSION: str = "0.3.4"
 pub const MAX_DURATION_MS: u64 = 86_400_000u64 // 24 hours (prevents u64 ns overflow)
 
 /// Configuration or CLI argument validation error.
@@ -10,13 +10,14 @@ pub struct ConfigError {
     pub message: str
 }
 
-/// Parsed HTTP/1.1 target endpoint (`http://host[:port][/path[?query]]`).
+/// Parsed HTTP/HTTPS target endpoint (`http[s]://host[:port][/path[?query]]`).
 @derive(Eq, Show)
 pub struct TargetSpec {
     pub host: str
     pub port: u16
     pub host_header: str
     pub target_path: str
+    pub is_tls: bool = false
 }
 
 /// Optional CI pass/fail thresholds (0 / 0.0 means disabled).
@@ -110,18 +111,15 @@ pub fn parse_header_arg(raw: str) -> (str, str) fails { ConfigError } {
     (name, val)
 }
 
-/// Parses an `http://host[:port][/path[?query]]` target URL (strictly cleartext HTTP/1.1).
+/// Parses an `http://` or `https://` target URL (`http[s]://host[:port][/path[?query]]`).
 pub fn parse_target_url(raw: str) -> TargetSpec fails { ConfigError } {
     let s = raw.trim()
-    if s.starts_with("https://") || s.starts_with("HTTPS://") {
-        fail ConfigError {
-            message: "bloodwrk is cleartext HTTP/1.1 only (zero crypto dependencies); use http:// or --unix-socket"
-        }
-    }
-    let rest = if s.starts_with("http://") || s.starts_with("HTTP://") {
-        s[7u64..s.len()]
+    let (is_tls, default_port, rest) = if s.starts_with("https://") || s.starts_with("HTTPS://") {
+        (true, 443u16, s[8u64..s.len()].clone())
+    } else if s.starts_with("http://") || s.starts_with("HTTP://") {
+        (false, 80u16, s[7u64..s.len()].clone())
     } else {
-        fail ConfigError { message: "target URL must start with http:// (got: $raw)" }
+        fail ConfigError { message: "target URL must start with http:// or https:// (got: $raw)" }
     }
     if rest.is_empty() {
         fail ConfigError { message: "missing host in URL: $raw" }
@@ -165,7 +163,7 @@ pub fn parse_target_url(raw: str) -> TargetSpec fails { ConfigError } {
         }
         let host = authority[1u64..close_b].clone()
         let port: u16 = if close_b + 1u64 == ab.len() {
-            80u16
+            default_port
         } else if ab[close_b + 1u64] == ':' {
             let ps = authority[(close_b + 2u64)..ab.len()]
             match parse_u64_digits(ps) {
@@ -180,6 +178,7 @@ pub fn parse_target_url(raw: str) -> TargetSpec fails { ConfigError } {
             port,
             host_header: authority.clone(),
             target_path: move target_path,
+            is_tls,
         }
     } else {
         let colon: u64 = loop (i: u64 = 0u64) {
@@ -191,7 +190,7 @@ pub fn parse_target_url(raw: str) -> TargetSpec fails { ConfigError } {
         }
         let host = authority[0u64..colon].clone()
         let port: u16 = if colon >= ab.len() {
-            80u16
+            default_port
         } else {
             let ps = authority[(colon + 1u64)..ab.len()]
             match parse_u64_digits(ps) {
@@ -204,6 +203,7 @@ pub fn parse_target_url(raw: str) -> TargetSpec fails { ConfigError } {
             port,
             host_header: authority.clone(),
             target_path: move target_path,
+            is_tls,
         }
     }
 }

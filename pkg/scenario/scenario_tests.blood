@@ -14,7 +14,7 @@ test "parse_duration_ms handles ms, s, m, h, bare seconds, and rejects invalid" 
     assert (try parse_duration_ms("25h")).is_err()
 }
 
-test "parse_target_url parses IPv4, hostname, IPv6, query, and rejects https://" {
+test "parse_target_url parses IPv4, hostname, IPv6, query, and https://" {
     let a = parse_target_url("http://127.0.0.1:8080/api/items?limit=10#frag")?
     assert a.host == "127.0.0.1"
     assert a.port == 8080u16
@@ -32,8 +32,8 @@ test "parse_target_url parses IPv4, hostname, IPv6, query, and rejects https://"
     assert c.host_header == "[::1]:9000"
     assert c.target_path == "/ok"
 
-    let https_res = try parse_target_url("https://example.com/")
-    assert https_res.is_err()
+    let https_res = parse_target_url("https://example.com/")?
+    assert https_res.is_tls && https_res.port == 443u16 && https_res.host == "example.com"
 }
 
 test "parse_header_arg and evaluate_thresholds enforce CI budgets" {
@@ -70,7 +70,9 @@ test "parse_scenario_toml parses weighted multi-endpoint workloads and rejects i
     assert sc.requests[1].method == "POST"
     assert sc.requests[1].body == "{\"ok\":true}"
 
-    // Reject https:// and weight 0.
-    assert (try parse_scenario_toml("url = \"https://example.com\"\n")).is_err()
+    // Accept https:// and reject weight 0 / invalid scheme.
+    let https_sc = parse_scenario_toml("url = \"https://example.com\"\n")?
+    assert https_sc.url == "https://example.com"
+    assert (try parse_scenario_toml("url = \"ftp://example.com\"\n")).is_err()
     assert (try parse_scenario_toml("url = \"http://127.0.0.1:8080\"\n[[requests]]\npath = \"/ok\"\nweight = 0\n")).is_err()
 }

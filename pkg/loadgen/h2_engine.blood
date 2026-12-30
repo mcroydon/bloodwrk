@@ -1,0 +1,1129 @@
+/// Non-blocking `std.sys.Poll` TLS 1.3 (`tls.Tls` / AWS-LC) & HTTP/2 (`http.H2Conn`) loadgen worker.
+///
+/// Supports:
+/// - `https://` + `--http2`: AWS-LC TLS 1.3 ALPN `["h2"]` + multiplexed `http.H2Conn` (`--max-streams`)
+/// - `http://` + `--http2`: cleartext `h2c` prior-knowledge + multiplexed `http.H2Conn`
+/// - `https://` (HTTP/1.1): AWS-LC TLS 1.3 ALPN `["http/1.1"]` + `h1client` keep-alive
+namespace loadgen
+
+priv const TH_TLS_CHUNK: u64 = 16_384u64
+priv const TH_MAX_TLS_RECS: u32 = 32u32
+
+@derive(Copy, Eq)
+priv enum ThPhase {
+    Closed
+    Connecting
+    TlsHandshake
+    Active
+}
+
+priv linear enum ThTls {
+    Plain
+    Handshaking { conn: tls.Conn }
+    Active { conn: tls.Conn }
+}
+
+priv struct ThSlot {
+    fd: i32
+    interest: u8
+    phase: ThPhase
+    wire_rx: std.bytes.Bytes
+    wire_tx: std.bytes.Bytes
+    plain_rx: std.bytes.Bytes
+    plain_tx: std.bytes.Bytes
+    h2: Option<http.H2Conn>
+    stream_ids: Vec<u32>
+    stream_starts: Vec<u64>
+    stream_statuses: Vec<u16>
+    stream_first_bytes: Vec<u64>
+    h1_in_flight: bool
+    h1_start_ns: u64
+    h1_first_byte_ns: u64
+    h1_reading_body: bool
+    h1_status: u16
+    h1_keep_alive: bool
+    h1_body_mode: BodyMode
+    h1_chunk_dec: h1client.ChunkSkipper
+    deadline_ns: u64
+}
+
+priv fn ThSlot.empty() -> ThSlot {
+    ThSlot {
+        fd: -1i32,
+        interest: INTEREST_NONE,
+        phase: .Closed,
+        wire_rx: std.bytes.Bytes.with_capacity(RX_CHUNK_BYTES),
+        wire_tx: std.bytes.Bytes.with_capacity(16_384u64),
+        plain_rx: std.bytes.Bytes.with_capacity(RX_CHUNK_BYTES),
+        plain_tx: std.bytes.Bytes.with_capacity(16_384u64),
+        h2: .None,
+        stream_ids: [],
+        stream_starts: [],
+        stream_statuses: [],
+        stream_first_bytes: [],
+        h1_in_flight: false,
+        h1_start_ns: 0u64,
+        h1_first_byte_ns: 0u64,
+        h1_reading_body: false,
+        h1_status: 0u16,
+        h1_keep_alive: true,
+        h1_body_mode: .None,
+        h1_chunk_dec: h1client.ChunkSkipper.new(),
+        deadline_ns: 0u64,
+    }
+}
+
+priv fn th_tls_close(move t: ThTls) needs { tls.Tls } {
+    match move t {
+        .Plain => {}
+        .Handshaking { conn } => tls.Tls.close(move conn)
+        .Active { conn } => tls.Tls.close(move conn)
+    }
+}
+
+priv fn th_tls_replace(mut dst: ThTls, move next: ThTls) needs { tls.Tls } {
+    let old = std.mem.replace(mut dst, move next)
+    th_tls_close(move old)
+}
+
+priv fn th_random_seed32() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw_res: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(32u64)?) } catch { e => .Err(e) }
+    let .Ok(raw) = raw_res else { return .None }
+    if raw.len() != 32u64 { return .None }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { seed[i] = raw[i] }
+    .Some(seed)
+}
+
+priv fn th_random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    try { std.crypto.SipKey.random()? } catch {
+        std.os.Errno { .. } => std.crypto.SipKey.from_bytes([0u8; 16])
+    }
+}
+
+priv fn th_load_roots(ca_path: str) -> Result<tls.TrustStore, str> needs { std.sys.Fs, std.sys.TlsRoots } {
+    if !ca_path.is_empty() {
+        let pem = try { std.sys.Fs.read(ca_path)? } catch { e => return .Err("${e.kind}") }
+        try { .Ok(tls.TrustStore.from_pem(pem.view_of())?) } catch { e => .Err("$e") }
+    } else {
+        try { .Ok(tls.TrustStore.system()?) } catch { e => .Err("$e") }
+    }
+}
+
+priv fn th_flush_wire(
+    fd: i32,
+    mut buf: std.bytes.Bytes,
+    mut sum: RunSummary,
+    mut delta: WorkerDelta,
+    recording: bool,
+) -> i32 needs { std.sys.Net } {
+    if buf.is_empty() { return 0i32 }
+    let f = std.os.from_raw(fd)
+    let st: i32 = try {
+        let n = std.sys.Net.send_from(f, buf, 0u64)?
+        if n > 0u64 {
+            buf.consume(n)
+            if recording {
+                sum.bytes_written = sum.bytes_written + n
+                delta.bytes_written = delta.bytes_written + n
+            }
+            1i32
+        } else {
+            0i32
+        }
+    } catch {
+        err => {
+            match err.kind {
+                .WouldBlock => 0i32
+                .Other(code) if code == std.os.EINTR => 0i32
+                _ => -1i32
+            }
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    st
+}
+
+priv fn th_recv_wire(
+    fd: i32,
+    mut buf: std.bytes.Bytes,
+    mut sum: RunSummary,
+    mut delta: WorkerDelta,
+    recording: bool,
+) -> i32 needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let st: i32 = try {
+        let n = std.sys.Net.recv_upto(f, mut buf, RX_CHUNK_BYTES)?
+        if n == 0u64 {
+            -2i32 // EOF
+        } else {
+            if recording {
+                sum.bytes_read = sum.bytes_read + n
+                delta.bytes_read = delta.bytes_read + n
+            }
+            1i32
+        }
+    } catch {
+        err => {
+            match err.kind {
+                .WouldBlock => 0i32
+                .Other(code) if code == std.os.EINTR => 0i32
+                _ => -1i32
+            }
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    st
+}
+
+priv fn th_seal_plain_to_wire(
+    mut t: ThTls,
+    mut plain_tx: std.bytes.Bytes,
+    mut wire_tx: std.bytes.Bytes,
+) -> bool needs { tls.Tls } {
+    if plain_tx.is_empty() { return true }
+    let taken = std.mem.replace(mut t, ThTls.Plain)
+    match move taken {
+        .Active { conn } => {
+            let src = plain_tx.view_of()
+            let tx_v: Vec<u8> = []
+            let off = 0u64
+            let ok = true
+            while off < src.len() {
+                let rem = src.len() - off
+                let chunk = if rem > TH_TLS_CHUNK { TH_TLS_CHUNK } else { rem }
+                let sr: Result<(), tls.Error> = try {
+                    tls.Tls.seal(conn, src[off..(off + chunk)], mut tx_v)?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                if sr.is_err() {
+                    ok = false
+                    break
+                }
+                off = off + chunk
+            }
+            if !tx_v.is_empty() { wire_tx.push_bytes(tx_v.view_of()) }
+            plain_tx.clear()
+            if !ok {
+                tls.Tls.close(move conn)
+                return false
+            }
+            th_tls_replace(mut t, ThTls.Active { conn: move conn })
+            true
+        }
+        other => {
+            th_tls_replace(mut t, move other)
+            false
+        }
+    }
+}
+
+priv fn th_decrypt_wire_to_plain(
+    mut t: ThTls,
+    mut wire_rx: std.bytes.Bytes,
+    mut plain_rx: std.bytes.Bytes,
+    mut wire_tx: std.bytes.Bytes,
+) -> (bool, bool) needs { tls.Tls } {
+    let taken = std.mem.replace(mut t, ThTls.Plain)
+    match move taken {
+        .Active { conn } => {
+            let rx_v: Vec<u8> = Vec.with_capacity(wire_rx.len())
+            let wv = wire_rx.view_of()
+            for i in 0u64..wv.len() { rx_v.push(wv[i]) }
+            let tx_v: Vec<u8> = []
+            let pv: Vec<u8> = []
+            let before = rx_v.len()
+            let ok = true
+            let peer_eof = false
+            let n = 0u32
+            while n < TH_MAX_TLS_RECS && !rx_v.is_empty() {
+                let or_res: Result<tls.Opened, tls.Error> = try {
+                    .Ok(tls.Tls.open_record(conn, mut rx_v, mut pv, mut tx_v)?)
+                } catch { e => .Err(e) }
+                n = n + 1u32
+                match or_res {
+                    .Ok(.NeedMore) => break
+                    .Ok(.Data) => continue
+                    .Ok(.Handled) => continue
+                    .Ok(.PeerClosed) => {
+                        peer_eof = true
+                        break
+                    }
+                    .Err(_) => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            let consumed = before - rx_v.len()
+            if consumed > 0u64 { wire_rx.consume(consumed) }
+            if !pv.is_empty() { plain_rx.push_bytes(pv.view_of()) }
+            if !tx_v.is_empty() { wire_tx.push_bytes(tx_v.view_of()) }
+            if !ok {
+                tls.Tls.close(move conn)
+                return (false, true)
+            }
+            th_tls_replace(mut t, ThTls.Active { conn: move conn })
+            (true, peer_eof)
+        }
+        other => {
+            th_tls_replace(mut t, move other)
+            (false, true)
+        }
+    }
+}
+
+priv fn th_record_completion(
+    mut sum: RunSummary,
+    mut delta: WorkerDelta,
+    status: u16,
+    lat_us: u64,
+    ttfb_us: u64,
+    recording: bool,
+) {
+    if !recording { return }
+    sum.completed = sum.completed + 1u64
+    delta.completed = delta.completed + 1u64
+    sum.hist.record(lat_us)
+    if ttfb_us > 0u64 { sum.ttfb_hist.record(ttfb_us) }
+    delta.lat_sum_us = delta.lat_sum_us + lat_us
+    delta.lat_count = delta.lat_count + 1u64
+    let idx = status.to_u64()
+    if idx < sum.status_codes.len() {
+        sum.status_codes[idx] = sum.status_codes[idx] + 1u64
+    }
+    if status >= 200u16 && status < 300u16 {
+        sum.status_2xx = sum.status_2xx + 1u64
+        delta.status_2xx = delta.status_2xx + 1u64
+    } else if status >= 300u16 && status < 400u16 {
+        sum.status_3xx = sum.status_3xx + 1u64
+        delta.status_3xx = delta.status_3xx + 1u64
+    } else if status >= 400u16 && status < 500u16 {
+        sum.status_4xx = sum.status_4xx + 1u64
+        delta.status_4xx = delta.status_4xx + 1u64
+    } else if status >= 500u16 && status < 600u16 {
+        sum.status_5xx = sum.status_5xx + 1u64
+        delta.status_5xx = delta.status_5xx + 1u64
+    } else {
+        sum.status_other = sum.status_other + 1u64
+    }
+}
+
+priv fn th_close_slot(
+    mut poll: std.sys.Poller,
+    mut sl: ThSlot,
+    mut tl: ThTls,
+    live: LiveCounters,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if sl.fd >= 0i32 {
+        if sl.interest != INTEREST_NONE {
+            std.sys.Poll.deregister(mut poll, sl.fd) ?? ()
+            sl.interest = INTEREST_NONE
+        }
+        close_raw_fd(sl.fd)
+        sl.fd = -1i32
+        let _ = live.active_conns.fetch_sub(1u64, .Relaxed)
+    }
+    th_tls_replace(mut tl, ThTls.Plain)
+    sl.phase = .Closed
+    sl.h2 = .None
+    sl.wire_rx.clear()
+    sl.wire_tx.clear()
+    sl.plain_rx.clear()
+    sl.plain_tx.clear()
+    sl.stream_ids.clear()
+    sl.stream_starts.clear()
+    sl.stream_statuses.clear()
+    sl.stream_first_bytes.clear()
+    sl.h1_in_flight = false
+    sl.h1_reading_body = false
+}
+
+priv fn th_build_h2_req_fields(plan: RunPlan) -> Vec<http.H2Field> {
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(std.bytes.of_str(":method"), std.bytes.of_str(plan.h2_method)),
+        http.H2Field.new(std.bytes.of_str(":scheme"), std.bytes.of_str(plan.h2_scheme)),
+        http.H2Field.new(std.bytes.of_str(":authority"), std.bytes.of_str(plan.h2_authority)),
+        http.H2Field.new(std.bytes.of_str(":path"), std.bytes.of_str(plan.h2_path)),
+    ]
+    if !plan.h2_body.is_empty() {
+        fields.push(http.H2Field.new(std.bytes.of_str("content-length"), std.bytes.of_str("${plan.h2_body.len()}")))
+    }
+    for i in 0u64..plan.h2_headers.len() {
+        let (k, v) = plan.h2_headers[i]
+        let kb = std.bytes.of_str(k)
+        let low: Vec<u8> = Vec.with_capacity(kb.len())
+        for j in 0u64..kb.len() {
+            let b = kb[j]
+            low.push(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+        }
+        fields.push(http.H2Field.new(low.view_of(), std.bytes.of_str(v)))
+    }
+    fields
+}
+
+priv fn th_parse_status_field(headers: Vec<http.H2Field>) -> u16 {
+    for i in 0u64..headers.len() {
+        if std.bytes.eq(headers[i].name.view_of(), std.bytes.of_str(":status")) {
+            let s = std.bytes.to_str(headers[i].value.view_of()) ?? ""
+            let pv: Option<u64> = try std.num.parse_u64(s)
+            if pv is .Some(v) && v >= 100u64 && v <= 599u64 {
+                return v.to_u16()
+            }
+        }
+    }
+    200u16
+}
+
+priv fn th_fill_h2_streams(
+    mut sl: ThSlot,
+    plan: RunPlan,
+    max_streams: u32,
+    now_ns: u64,
+    timeout_ns: u64,
+    mut quota_left: u64,
+    use_quota: bool,
+    keep_running: bool,
+) -> bool {
+    if !keep_running { return true }
+    let limit = max_streams.to_u64()
+    while sl.stream_ids.len() < limit {
+        if use_quota && quota_left == 0u64 { break }
+        let taken = std.mem.replace(mut sl.h2, .None)
+        let .Some(c) = move taken else { return false }
+        if c.draining() {
+            sl.h2 = .Some(move c)
+            return false
+        }
+        let fields = th_build_h2_req_fields(plan)
+        let has_body = !plan.h2_body.is_empty()
+        let open_res: Result<u32, http.H2Error> = try {
+            let sid = c.open_stream(move fields, !has_body, mut sl.plain_tx)?
+            if has_body {
+                c.send_data(sid, plan.h2_body.view_of(), true, mut sl.plain_tx)?
+            }
+            .Ok(sid)
+        } catch { e => .Err(e) }
+        sl.h2 = .Some(move c)
+        match open_res {
+            .Ok(sid) => {
+                sl.stream_ids.push(sid)
+                sl.stream_starts.push(now_ns)
+                sl.stream_statuses.push(0u16)
+                sl.stream_first_bytes.push(0u64)
+                if use_quota { quota_left = quota_left - 1u64 }
+                if timeout_ns > 0u64 { sl.deadline_ns = now_ns + timeout_ns }
+            }
+            .Err(_) => return false
+        }
+    }
+    true
+}
+
+priv fn th_find_stream_idx(sl: ThSlot, sid: u32) -> Option<u64> {
+    for i in 0u64..sl.stream_ids.len() {
+        if sl.stream_ids[i] == sid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn th_remove_stream_idx(mut sl: ThSlot, idx: u64) {
+    let last = sl.stream_ids.len() - 1u64
+    if idx != last {
+        sl.stream_ids[idx] = sl.stream_ids[last]
+        sl.stream_starts[idx] = sl.stream_starts[last]
+        sl.stream_statuses[idx] = sl.stream_statuses[last]
+        sl.stream_first_bytes[idx] = sl.stream_first_bytes[last]
+    }
+    let _ = sl.stream_ids.pop() ?? 0u32
+    let _ = sl.stream_starts.pop() ?? 0u64
+    let _ = sl.stream_statuses.pop() ?? 0u16
+    let _ = sl.stream_first_bytes.pop() ?? 0u64
+}
+
+priv fn th_process_h2_rx(
+    mut sl: ThSlot,
+    now_ns: u64,
+    recording: bool,
+    mut sum: RunSummary,
+    mut delta: WorkerDelta,
+) -> bool {
+    if sl.plain_rx.is_empty() { return true }
+    let copy_buf = std.bytes.Bytes.with_capacity(sl.plain_rx.len())
+    copy_buf.push_bytes(sl.plain_rx.view_of())
+    let src = copy_buf.view_of()
+    let at = 0u64
+    let ok = true
+
+    loop {
+        let taken = std.mem.replace(mut sl.h2, .None)
+        let .Some(c) = move taken else { ok = false; break }
+        let ev_res: Result<Option<http.H2StreamEvent>, http.H2Error> = try {
+            .Ok(c.receive_stream(src, mut at, mut sl.plain_tx)?)
+        } catch { e => .Err(e) }
+        match move ev_res {
+            .Ok(.Some(.Headers { stream, headers, end_stream })) => {
+                let code = th_parse_status_field(headers)
+                if th_find_stream_idx(sl, stream) is .Some(idx) {
+                    sl.stream_statuses[idx] = code
+                    if sl.stream_first_bytes[idx] == 0u64 { sl.stream_first_bytes[idx] = now_ns }
+                    if end_stream {
+                        let st_ns = sl.stream_starts[idx]
+                        let lat_us = if now_ns >= st_ns { (now_ns - st_ns) / 1000u64 } else { 0u64 }
+                        let ttfb_us = if sl.stream_first_bytes[idx] >= st_ns { (sl.stream_first_bytes[idx] - st_ns) / 1000u64 } else { lat_us }
+                        th_record_completion(mut sum, mut delta, code, lat_us, ttfb_us, recording)
+                        th_remove_stream_idx(mut sl, idx)
+                    }
+                }
+                sl.h2 = .Some(move c)
+            }
+            .Ok(.Some(.Data { stream, bytes, end_stream })) => {
+                let n = bytes.len()
+                if n > 0u64 {
+                    let cap_r: Result<(), http.H2Error> = try {
+                        c.release_stream_capacity(stream, n, mut sl.plain_tx)?
+                        .Ok(())
+                    } catch { e => .Err(e) }
+                    let _ = cap_r.is_ok()
+                }
+                if end_stream {
+                    if th_find_stream_idx(sl, stream) is .Some(idx) {
+                        let st_ns = sl.stream_starts[idx]
+                        let code = if sl.stream_statuses[idx] > 0u16 { sl.stream_statuses[idx] } else { 200u16 }
+                        let lat_us = if now_ns >= st_ns { (now_ns - st_ns) / 1000u64 } else { 0u64 }
+                        let ttfb_us = if sl.stream_first_bytes[idx] >= st_ns { (sl.stream_first_bytes[idx] - st_ns) / 1000u64 } else { lat_us }
+                        th_record_completion(mut sum, mut delta, code, lat_us, ttfb_us, recording)
+                        th_remove_stream_idx(mut sl, idx)
+                    }
+                }
+                sl.h2 = .Some(move c)
+            }
+            .Ok(.Some(.Trailers { stream, .. })) => {
+                if th_find_stream_idx(sl, stream) is .Some(idx) {
+                    let st_ns = sl.stream_starts[idx]
+                    let code = if sl.stream_statuses[idx] > 0u16 { sl.stream_statuses[idx] } else { 200u16 }
+                    let lat_us = if now_ns >= st_ns { (now_ns - st_ns) / 1000u64 } else { 0u64 }
+                    let ttfb_us = if sl.stream_first_bytes[idx] >= st_ns { (sl.stream_first_bytes[idx] - st_ns) / 1000u64 } else { lat_us }
+                    th_record_completion(mut sum, mut delta, code, lat_us, ttfb_us, recording)
+                    th_remove_stream_idx(mut sl, idx)
+                }
+                sl.h2 = .Some(move c)
+            }
+            .Ok(.Some(.Informational { .. })) => {
+                sl.h2 = .Some(move c)
+            }
+            .Ok(.Some(.Reset { stream, .. })) => {
+                if th_find_stream_idx(sl, stream) is .Some(idx) {
+                    th_remove_stream_idx(mut sl, idx)
+                    if recording {
+                        sum.err_reset = sum.err_reset + 1u64
+                        delta.err_total = delta.err_total + 1u64
+                    }
+                }
+                sl.h2 = .Some(move c)
+            }
+            .Ok(.Some(.GoAway { .. })) => {
+                sl.h2 = .Some(move c)
+                ok = false
+                break
+            }
+            .Ok(.None) => {
+                sl.h2 = .Some(move c)
+                break
+            }
+            .Err(err) => {
+                sl.h2 = .Some(move c)
+                if err.stream == 0u32 {
+                    ok = false
+                    break
+                }
+                if th_find_stream_idx(sl, err.stream) is .Some(idx) {
+                    th_remove_stream_idx(mut sl, idx)
+                    if recording {
+                        sum.err_http = sum.err_http + 1u64
+                        delta.err_total = delta.err_total + 1u64
+                    }
+                }
+            }
+        }
+    }
+    if at > 0u64 { sl.plain_rx.consume(at) }
+    ok
+}
+
+priv fn th_process_h1_rx(
+    mut sl: ThSlot,
+    is_head_req: bool,
+    now_ns: u64,
+    recording: bool,
+    mut sum: RunSummary,
+    mut delta: WorkerDelta,
+) -> (bool, bool) {
+    // Returns (ok, completed_one)
+    let completed_any = false
+    loop {
+        if !sl.h1_in_flight { break }
+        if !sl.h1_reading_body {
+            match h1client.parse_response_head(sl.plain_rx.view_of(), is_head_req) {
+                .Incomplete => break
+                .Error => {
+                    if recording {
+                        sum.err_http = sum.err_http + 1u64
+                        delta.err_total = delta.err_total + 1u64
+                    }
+                    return (false, completed_any)
+                }
+                .Complete { meta } => {
+                    sl.plain_rx.consume(meta.head_len)
+                    if meta.is_interim {
+                        continue
+                    }
+                    if sl.h1_first_byte_ns == 0u64 { sl.h1_first_byte_ns = now_ns }
+                    sl.h1_status = meta.status
+                    sl.h1_keep_alive = meta.keep_alive
+                    match meta.framing {
+                        .None => {
+                            let lat_us = if now_ns >= sl.h1_start_ns { (now_ns - sl.h1_start_ns) / 1000u64 } else { 0u64 }
+                            let ttfb_us = if sl.h1_first_byte_ns >= sl.h1_start_ns { (sl.h1_first_byte_ns - sl.h1_start_ns) / 1000u64 } else { lat_us }
+                            th_record_completion(mut sum, mut delta, sl.h1_status, lat_us, ttfb_us, recording)
+                            sl.h1_in_flight = false
+                            completed_any = true
+                            if !sl.h1_keep_alive { return (false, completed_any) }
+                        }
+                        .Fixed { len } => {
+                            if len == 0u64 {
+                                let lat_us = if now_ns >= sl.h1_start_ns { (now_ns - sl.h1_start_ns) / 1000u64 } else { 0u64 }
+                                let ttfb_us = if sl.h1_first_byte_ns >= sl.h1_start_ns { (sl.h1_first_byte_ns - sl.h1_start_ns) / 1000u64 } else { lat_us }
+                                th_record_completion(mut sum, mut delta, sl.h1_status, lat_us, ttfb_us, recording)
+                                sl.h1_in_flight = false
+                                completed_any = true
+                                if !sl.h1_keep_alive { return (false, completed_any) }
+                            } else {
+                                sl.h1_body_mode = .Fixed { remaining: len }
+                                sl.h1_reading_body = true
+                            }
+                        }
+                        .Chunked => {
+                            sl.h1_chunk_dec = h1client.ChunkSkipper.new()
+                            sl.h1_body_mode = .Chunked
+                            sl.h1_reading_body = true
+                        }
+                        .UntilEof => {
+                            sl.h1_body_mode = .UntilEof
+                            sl.h1_reading_body = true
+                        }
+                    }
+                }
+            }
+        }
+        if sl.h1_reading_body {
+            match sl.h1_body_mode {
+                .Fixed { remaining } => {
+                    let avail = sl.plain_rx.len()
+                    let take = if avail < remaining { avail } else { remaining }
+                    if take > 0u64 { sl.plain_rx.consume(take) }
+                    let left = remaining - take
+                    if left == 0u64 {
+                        let lat_us = if now_ns >= sl.h1_start_ns { (now_ns - sl.h1_start_ns) / 1000u64 } else { 0u64 }
+                        let ttfb_us = if sl.h1_first_byte_ns >= sl.h1_start_ns { (sl.h1_first_byte_ns - sl.h1_start_ns) / 1000u64 } else { lat_us }
+                        th_record_completion(mut sum, mut delta, sl.h1_status, lat_us, ttfb_us, recording)
+                        sl.h1_in_flight = false
+                        sl.h1_reading_body = false
+                        completed_any = true
+                        if !sl.h1_keep_alive { return (false, completed_any) }
+                    } else {
+                        sl.h1_body_mode = .Fixed { remaining: left }
+                        break
+                    }
+                }
+                .Chunked => {
+                    match sl.h1_chunk_dec.advance(sl.plain_rx.view_of()) {
+                        .NeedMore { consumed } => {
+                            if consumed > 0u64 { sl.plain_rx.consume(consumed) }
+                            break
+                        }
+                        .Done { consumed } => {
+                            if consumed > 0u64 { sl.plain_rx.consume(consumed) }
+                            let lat_us = if now_ns >= sl.h1_start_ns { (now_ns - sl.h1_start_ns) / 1000u64 } else { 0u64 }
+                            let ttfb_us = if sl.h1_first_byte_ns >= sl.h1_start_ns { (sl.h1_first_byte_ns - sl.h1_start_ns) / 1000u64 } else { lat_us }
+                            th_record_completion(mut sum, mut delta, sl.h1_status, lat_us, ttfb_us, recording)
+                            sl.h1_in_flight = false
+                            sl.h1_reading_body = false
+                            completed_any = true
+                            if !sl.h1_keep_alive { return (false, completed_any) }
+                        }
+                        .Error => {
+                            if recording {
+                                sum.err_http = sum.err_http + 1u64
+                                delta.err_total = delta.err_total + 1u64
+                            }
+                            return (false, completed_any)
+                        }
+                    }
+                }
+                .UntilEof | .None => {
+                    sl.plain_rx.clear()
+                    break
+                }
+            }
+        }
+    }
+    (true, completed_any)
+}
+
+priv fn th_open_h2_on_slot(mut sl: ThSlot) needs { std.sys.Random } {
+    let cfg = http.H2Config {
+        mode: .Streaming,
+        max_streams: 256u32,
+        max_body: 67_108_864u64,
+        max_send_body: 67_108_864u64,
+        max_buffered: 67_108_864u64,
+        max_send_buffered: 67_108_864u64,
+        initial_stream_window: http.H2_STREAM_WINDOW,
+        connection_window: http.H2_CONNECTION_WINDOW,
+    }
+    let key = th_random_sip_key()
+    let c = http.H2Conn.open_with_key(.Client, cfg, key, mut sl.plain_tx)
+    sl.h2 = .Some(move c)
+}
+
+/// Executes one multi-connection worker for TLS 1.3 (`https://`) and/or HTTP/2 (`--http2`).
+priv fn run_tls_h2_worker(
+    plan: RunPlan,
+    n_conns: u32,
+    record_start_ns: u64,
+    end_ns: u64,
+    timeout_ns: u64,
+    worker_quota: u64,
+    use_quota: bool,
+    stop_flag: std.sync.Atomic<bool>,
+    live: LiveCounters,
+) -> RunSummary needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let sum = RunSummary.empty()
+    let delta = WorkerDelta {}
+    let n_slots = n_conns.to_u64()
+    let max_streams = if plan.max_streams == 0u32 { 16u32 } else { plan.max_streams }
+
+    let roots_opt: Option<std.sync.Shared<tls.TrustStore>> = if plan.is_tls {
+        match th_load_roots(plan.tls_ca_cert) {
+            .Ok(ts) => .Some(std.sync.Shared.new(move ts))
+            .Err(_) => {
+                std.sys.Poll.close(mut poll) ?? ()
+                sum.err_connect = sum.err_connect + 1u64
+                return sum
+            }
+        }
+    } else {
+        .None
+    }
+    defer {
+        if move roots_opt is .Some(sh) {
+            std.sync.Shared.release(move sh)
+        }
+    }
+
+    let sname_str = if plan.tls_server_name == "127.0.0.1" || plan.tls_server_name == "::1" || plan.tls_server_name.is_empty() {
+        "localhost"
+    } else {
+        plan.tls_server_name.clone()
+    }
+    let sname_opt: Option<tls.ServerName> = if plan.is_tls {
+        let r: Result<tls.ServerName, tls.BadServerName> = try { .Ok(tls.ServerName.parse(sname_str)?) } catch { e => .Err(e) }
+        match r {
+            .Ok(sn) => .Some(sn)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+
+    let slots: Vec<ThSlot> = Vec.with_capacity(n_slots)
+    let tls_slots = Vec.new_linear<ThTls>()
+    tls_slots.reserve(n_slots)
+    for _ in 0u64..n_slots {
+        slots.push(ThSlot.empty())
+        tls_slots.push_linear(ThTls.Plain)
+    }
+
+    let quota_left = worker_quota
+    let next_flush_ns = std.sys.Clock.now() + SNAPSHOT_FLUSH_NS
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+
+    // Initial dial of all connection slots.
+    let init_ns = std.sys.Clock.now()
+    for i in 0u64..n_slots {
+        if use_quota && quota_left == 0u64 { break }
+        let sl = std.mem.replace(mut slots[i], ThSlot.empty())
+        let dial_res: Option<(i32, bool)> = match plan.target {
+            .Tcp { addr } => {
+                match try std.sys.Net.connect_start(addr) {
+                    .Ok(.Connected { fd }) => .Some((std.os.into_raw(move fd), true))
+                    .Ok(.InProgress { fd }) => .Some((std.os.into_raw(move fd), false))
+                    .Err(_) => .None
+                }
+            }
+            .Unix { path } => {
+                match try std.sys.Unix.connect(path) {
+                    .Ok(fd) => {
+                        let nb = try std.sys.Net.set_nonblocking(fd, true)
+                        if nb.is_err() {
+                            std.sys.Net.close_quiet(move fd)
+                            .None
+                        } else {
+                            .Some((std.os.into_raw(move fd), true))
+                        }
+                    }
+                    .Err(_) => .None
+                }
+            }
+        }
+        match dial_res {
+            .Some((raw_fd, connected)) => {
+                sl.fd = raw_fd
+                sl.phase = if connected { .Active } else { .Connecting }
+                sl.deadline_ns = if timeout_ns > 0u64 { init_ns + timeout_ns } else { 0u64 }
+                sum.connects = sum.connects + 1u64
+                let _ = live.active_conns.fetch_add(1u64, .Relaxed)
+                if connected {
+                    if plan.is_tls {
+                        let alpn: Vec<str> = if plan.http2 { ["h2"] } else { ["http/1.1"] }
+                        let ok_tls = if sname_opt is .Some(sn) {
+                            if roots_opt is .Some(rt) {
+                                if th_random_seed32() is .Some(seed) {
+                                    let cr: Result<tls.Conn, tls.Error> = try {
+                                        .Ok(tls.Tls.open_client(sn, rt, alpn.view_of(), [], seed, std.sys.Clock.wall())?)
+                                    } catch { e => .Err(e) }
+                                    match move cr {
+                                        .Ok(conn) => {
+                                            let rx_v: Vec<u8> = []
+                                            let tx_v: Vec<u8> = []
+                                            let sr: Result<tls.Step, tls.Error> = try {
+                                                .Ok(tls.Tls.step(conn, mut rx_v, mut tx_v)?)
+                                            } catch { e => .Err(e) }
+                                            if !tx_v.is_empty() { sl.wire_tx.push_bytes(tx_v.view_of()) }
+                                            match sr {
+                                                .Ok(.NeedMore) => {
+                                                    th_tls_replace(mut tls_slots[i], ThTls.Handshaking { conn: move conn })
+                                                    sl.phase = .TlsHandshake
+                                                    true
+                                                }
+                                                _ => {
+                                                    tls.Tls.close(move conn)
+                                                    false
+                                                }
+                                            }
+                                        }
+                                        .Err(_) => false
+                                    }
+                                } else { false }
+                            } else { false }
+                        } else { false }
+                        if !ok_tls {
+                            sum.err_connect = sum.err_connect + 1u64
+                            delta.err_total = delta.err_total + 1u64
+                            th_close_slot(mut poll, mut sl, mut tls_slots[i], live)
+                        } else {
+                            let _ = th_flush_wire(sl.fd, mut sl.wire_tx, mut sum, mut delta, false)
+                            let want: u8 = if !sl.wire_tx.is_empty() { INTEREST_RW } else { INTEREST_R }
+                            sl.interest = sync_interest(mut poll, sl.fd, i, sl.interest, want)
+                        }
+                    } else {
+                        if plan.http2 {
+                            th_open_h2_on_slot(mut sl)
+                            let _ = th_fill_h2_streams(mut sl, plan, max_streams, init_ns, timeout_ns, mut quota_left, use_quota, true)
+                            let _ = th_flush_wire(sl.fd, mut sl.plain_tx, mut sum, mut delta, false)
+                            let want: u8 = if !sl.plain_tx.is_empty() { INTEREST_RW } else { INTEREST_R }
+                            sl.interest = sync_interest(mut poll, sl.fd, i, sl.interest, want)
+                        }
+                    }
+                } else {
+                    sl.interest = sync_interest(mut poll, sl.fd, i, sl.interest, INTEREST_W)
+                }
+            }
+            .None => {
+                sum.err_connect = sum.err_connect + 1u64
+                delta.err_total = delta.err_total + 1u64
+            }
+        }
+        slots[i] = move sl
+    }
+
+    loop {
+        let now_ns = std.sys.Clock.now()
+        let time_expired = end_ns > 0u64 && now_ns >= end_ns
+        let stopped = stop_flag.load(.Acquire)
+        let keep_running = !stopped && !time_expired
+
+        if !keep_running { break }
+        if use_quota && quota_left == 0u64 {
+            let any_inflight = for i in 0u64..n_slots {
+                if !slots[i].stream_ids.is_empty() || slots[i].h1_in_flight {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !any_inflight { break }
+        }
+
+        ready.clear()
+        let waited = try std.sys.Poll.wait(mut poll, mut ready, .Some(POLL_SLICE_NS))
+        let _ = waited.is_ok()
+        let tick_ns = std.sys.Clock.now()
+        let tick_rec = tick_ns >= record_start_ns
+
+        for ri in 0u64..ready.len() {
+            let ev = ready[ri]
+            if ev.token.raw == 0u64 { continue }
+            let idx = ev.token.raw - 1u64
+            if idx >= n_slots { continue }
+            let sl = std.mem.replace(mut slots[idx], ThSlot.empty())
+            if sl.phase == .Closed {
+                slots[idx] = move sl
+                continue
+            }
+
+            if sl.phase == .Connecting {
+                let f = std.os.from_raw(sl.fd)
+                let fin = try std.sys.Net.connect_finish(f)
+                let _ = std.os.into_raw(move f)
+                if fin.is_err() || ev.error || ev.hangup {
+                    if tick_rec {
+                        sum.err_connect = sum.err_connect + 1u64
+                        delta.err_total = delta.err_total + 1u64
+                    }
+                    th_close_slot(mut poll, mut sl, mut tls_slots[idx], live)
+                } else if plan.is_tls {
+                    let alpn: Vec<str> = if plan.http2 { ["h2"] } else { ["http/1.1"] }
+                    let ok_tls = if sname_opt is .Some(sn) {
+                        if roots_opt is .Some(rt) {
+                            if th_random_seed32() is .Some(seed) {
+                                let cr: Result<tls.Conn, tls.Error> = try {
+                                    .Ok(tls.Tls.open_client(sn, rt, alpn.view_of(), [], seed, std.sys.Clock.wall())?)
+                                } catch { e => .Err(e) }
+                                match move cr {
+                                    .Ok(conn) => {
+                                        let rx_v: Vec<u8> = []
+                                        let tx_v: Vec<u8> = []
+                                        let sr: Result<tls.Step, tls.Error> = try {
+                                            .Ok(tls.Tls.step(conn, mut rx_v, mut tx_v)?)
+                                        } catch { e => .Err(e) }
+                                        if !tx_v.is_empty() { sl.wire_tx.push_bytes(tx_v.view_of()) }
+                                        match sr {
+                                            .Ok(.NeedMore) => {
+                                                th_tls_replace(mut tls_slots[idx], ThTls.Handshaking { conn: move conn })
+                                                sl.phase = .TlsHandshake
+                                                true
+                                            }
+                                            _ => {
+                                                tls.Tls.close(move conn)
+                                                false
+                                            }
+                                        }
+                                    }
+                                    .Err(_) => false
+                                }
+                            } else { false }
+                        } else { false }
+                    } else { false }
+                    if !ok_tls {
+                        if tick_rec {
+                            sum.err_connect = sum.err_connect + 1u64
+                            delta.err_total = delta.err_total + 1u64
+                        }
+                        th_close_slot(mut poll, mut sl, mut tls_slots[idx], live)
+                    } else {
+                        let _ = th_flush_wire(sl.fd, mut sl.wire_tx, mut sum, mut delta, tick_rec)
+                        let want: u8 = if !sl.wire_tx.is_empty() { INTEREST_RW } else { INTEREST_R }
+                        sl.interest = sync_interest(mut poll, sl.fd, idx, sl.interest, want)
+                    }
+                } else {
+                    sl.phase = .Active
+                    if plan.http2 {
+                        th_open_h2_on_slot(mut sl)
+                        let _ = th_fill_h2_streams(mut sl, plan, max_streams, tick_ns, timeout_ns, mut quota_left, use_quota, keep_running)
+                        let _ = th_flush_wire(sl.fd, mut sl.plain_tx, mut sum, mut delta, tick_rec)
+                        let want: u8 = if !sl.plain_tx.is_empty() { INTEREST_RW } else { INTEREST_R }
+                        sl.interest = sync_interest(mut poll, sl.fd, idx, sl.interest, want)
+                    }
+                }
+                slots[idx] = move sl
+                continue
+            }
+
+            if sl.phase == .TlsHandshake {
+                if ev.writable && !sl.wire_tx.is_empty() {
+                    if th_flush_wire(sl.fd, mut sl.wire_tx, mut sum, mut delta, tick_rec) < 0i32 {
+                        if tick_rec { sum.err_connect = sum.err_connect + 1u64; delta.err_total = delta.err_total + 1u64 }
+                        th_close_slot(mut poll, mut sl, mut tls_slots[idx], live)
+                        slots[idx] = move sl
+                        continue
+                    }
+                }
+                if ev.readable {
+                    if th_recv_wire(sl.fd, mut sl.wire_rx, mut sum, mut delta, tick_rec) < 0i32 {
+                        if tick_rec { sum.err_connect = sum.err_connect + 1u64; delta.err_total = delta.err_total + 1u64 }
+                        th_close_slot(mut poll, mut sl, mut tls_slots[idx], live)
+                        slots[idx] = move sl
+                        continue
+                    }
+                }
+                let taken_t = std.mem.replace(mut tls_slots[idx], ThTls.Plain)
+                match move taken_t {
+                    .Handshaking { conn } => {
+                        let rx_v: Vec<u8> = Vec.with_capacity(sl.wire_rx.len())
+                        let wv = sl.wire_rx.view_of()
+                        for bi in 0u64..wv.len() { rx_v.push(wv[bi]) }
+                        let tx_v: Vec<u8> = []
+                        let before = rx_v.len()
+                        let sr: Result<tls.Step, tls.Error> = try {
+                            .Ok(tls.Tls.step(conn, mut rx_v, mut tx_v)?)
+                        } catch { e => .Err(e) }
+                        let cons = before - rx_v.len()
+                        if cons > 0u64 { sl.wire_rx.consume(cons) }
+                        if !tx_v.is_empty() { sl.wire_tx.push_bytes(tx_v.view_of()) }
+                        match sr {
+                            .Ok(.NeedMore) => {
+                                th_tls_replace(mut tls_slots[idx], ThTls.Handshaking { conn: move conn })
+                                let _ = th_flush_wire(sl.fd, mut sl.wire_tx, mut sum, mut delta, tick_rec)
+                                let want: u8 = if !sl.wire_tx.is_empty() { INTEREST_RW } else { INTEREST_R }
+                                sl.interest = sync_interest(mut poll, sl.fd, idx, sl.interest, want)
+                            }
+                            .Ok(.Established { .. }) => {
+                                th_tls_replace(mut tls_slots[idx], ThTls.Active { conn: move conn })
+                                sl.phase = .Active
+                                if plan.http2 {
+                                    th_open_h2_on_slot(mut sl)
+                                    let _ = th_fill_h2_streams(mut sl, plan, max_streams, tick_ns, timeout_ns, mut quota_left, use_quota, keep_running)
+                                } else if !use_quota || quota_left > 0u64 {
+                                    sl.plain_tx.push_bytes(plan.wire_req.view_of())
+                                    sl.h1_in_flight = true
+                                    sl.h1_start_ns = tick_ns
+                                    sl.h1_first_byte_ns = 0u64
+                                    if use_quota { quota_left = quota_left - 1u64 }
+                                }
+                                if !th_seal_plain_to_wire(mut tls_slots[idx], mut sl.plain_tx, mut sl.wire_tx) {
+                                    th_close_slot(mut poll, mut sl, mut tls_slots[idx], live)
+                                } else {
+                                    let _ = th_flush_wire(sl.fd, mut sl.wire_tx, mut sum, mut delta, tick_rec)
+                                    let want: u8 = if !sl.wire_tx.is_empty() { INTEREST_RW } else { INTEREST_R }
+                                    sl.interest = sync_interest(mut poll, sl.fd, idx, sl.interest, want)
+                                }
+                            }
+                            _ => {
+                                tls.Tls.close(move conn)
+                                if tick_rec { sum.err_connect = sum.err_connect + 1u64; delta.err_total = delta.err_total + 1u64 }
+                                th_close_slot(mut poll, mut sl, mut tls_slots[idx], live)
+                            }
+                        }
+                    }
+                    other => {
+                        th_tls_replace(mut tls_slots[idx], move other)
+                        th_close_slot(mut poll, mut sl, mut tls_slots[idx], live)
+                    }
+                }
+                slots[idx] = move sl
+                continue
+            }
+
+            // Phase == Active (TLS+H2, cleartext H2C, or TLS+H1)
+            let alive = true
+            if ev.writable {
+                if plan.is_tls {
+                    if !sl.plain_tx.is_empty() {
+                        if !th_seal_plain_to_wire(mut tls_slots[idx], mut sl.plain_tx, mut sl.wire_tx) { alive = false }
+                    }
+                    if alive && !sl.wire_tx.is_empty() {
+                        if th_flush_wire(sl.fd, mut sl.wire_tx, mut sum, mut delta, tick_rec) < 0i32 { alive = false }
+                    }
+                } else if !sl.plain_tx.is_empty() {
+                    if th_flush_wire(sl.fd, mut sl.plain_tx, mut sum, mut delta, tick_rec) < 0i32 { alive = false }
+                }
+            }
+            if alive && ev.readable {
+                if plan.is_tls {
+                    let r = th_recv_wire(sl.fd, mut sl.wire_rx, mut sum, mut delta, tick_rec)
+                    if r < 0i32 && r != -2i32 {
+                        alive = false
+                    } else {
+                        let (dok, peof) = th_decrypt_wire_to_plain(mut tls_slots[idx], mut sl.wire_rx, mut sl.plain_rx, mut sl.wire_tx)
+                        if !dok { alive = false }
+                        if alive && plan.http2 {
+                            if !th_process_h2_rx(mut sl, tick_ns, tick_rec, mut sum, mut delta) { alive = false }
+                        } else if alive {
+                            let (hok, _) = th_process_h1_rx(mut sl, plan.is_head_req, tick_ns, tick_rec, mut sum, mut delta)
+                            if !hok { alive = false }
+                        }
+                        if peof || r == -2i32 { alive = false }
+                    }
+                } else {
+                    let r = th_recv_wire(sl.fd, mut sl.plain_rx, mut sum, mut delta, tick_rec)
+                    if r < 0i32 && r != -2i32 {
+                        alive = false
+                    } else {
+                        if !th_process_h2_rx(mut sl, tick_ns, tick_rec, mut sum, mut delta) { alive = false }
+                        if r == -2i32 { alive = false }
+                    }
+                }
+            } else if alive && (ev.error || ev.hangup) {
+                alive = false
+            }
+
+            if alive {
+                if plan.http2 {
+                    if !th_fill_h2_streams(mut sl, plan, max_streams, tick_ns, timeout_ns, mut quota_left, use_quota, keep_running) {
+                        alive = false
+                    }
+                } else if !sl.h1_in_flight && keep_running && (!use_quota || quota_left > 0u64) {
+                    sl.plain_tx.push_bytes(plan.wire_req.view_of())
+                    sl.h1_in_flight = true
+                    sl.h1_start_ns = tick_ns
+                    sl.h1_first_byte_ns = 0u64
+                    if use_quota { quota_left = quota_left - 1u64 }
+                }
+            }
+            if alive {
+                if plan.is_tls {
+                    if !sl.plain_tx.is_empty() {
+                        if !th_seal_plain_to_wire(mut tls_slots[idx], mut sl.plain_tx, mut sl.wire_tx) { alive = false }
+                    }
+                    if alive && !sl.wire_tx.is_empty() {
+                        if th_flush_wire(sl.fd, mut sl.wire_tx, mut sum, mut delta, tick_rec) < 0i32 { alive = false }
+                    }
+                    if alive {
+                        let want: u8 = if !sl.wire_tx.is_empty() { INTEREST_RW } else { INTEREST_R }
+                        sl.interest = sync_interest(mut poll, sl.fd, idx, sl.interest, want)
+                    }
+                } else {
+                    if !sl.plain_tx.is_empty() {
+                        if th_flush_wire(sl.fd, mut sl.plain_tx, mut sum, mut delta, tick_rec) < 0i32 { alive = false }
+                    }
+                    if alive {
+                        let want: u8 = if !sl.plain_tx.is_empty() { INTEREST_RW } else { INTEREST_R }
+                        sl.interest = sync_interest(mut poll, sl.fd, idx, sl.interest, want)
+                    }
+                }
+            }
+            if !alive {
+                th_close_slot(mut poll, mut sl, mut tls_slots[idx], live)
+            }
+            slots[idx] = move sl
+        }
+
+        if tick_ns >= next_flush_ns {
+            next_flush_ns = tick_ns + SNAPSHOT_FLUSH_NS
+            flush_delta(mut delta, live)
+        }
+    }
+
+    flush_delta(mut delta, live)
+    for i in 0u64..n_slots {
+        let sl = std.mem.replace(mut slots[i], ThSlot.empty())
+        th_close_slot(mut poll, mut sl, mut tls_slots[i], live)
+        slots[i] = move sl
+    }
+    Vec.drain_with(move tls_slots) { move t => th_tls_close(move t) }
+    std.sys.Poll.close(mut poll) ?? ()
+    sum
+}

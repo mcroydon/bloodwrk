@@ -4,7 +4,7 @@
 /// reactor, HTTP/1.1 pipelining, Unix domain sockets, live `pkg/tui` dashboard, and JSON/CSV CI gates.
 namespace bloodwrk
 
-pub const VERSION: str = "0.3.3"
+pub const VERSION: str = "0.3.4"
 
 @derive(Eq, Show, Copy)
 pub enum OutputFormat {
@@ -38,6 +38,9 @@ pub struct CliOpts {
     pub latency_correction: bool = false
     pub keep_alive: bool = true
     pub keep_alive_set: bool = false
+    pub http2: bool = false
+    pub max_streams: u32 = 16u32
+    pub ca_cert: str = ""
     pub no_tui: bool = false
     pub output: OutputFormat = .Text
     pub thresholds: scenario.CiThresholds = scenario.CiThresholds {}
@@ -49,7 +52,7 @@ pub struct CliOpts {
 }
 
 priv fn usage_text() -> str {
-    "bloodwrk ${VERSION} — Pure-Blood HTTP/1.1 load generator (zero crypto, zero unsafe)\n\nUSAGE:\n  bloodwrk [OPTIONS] <URL>\n\nOPTIONS:\n  -s, --scenario <FILE>      Load weighted multi-endpoint TOML scenario file\n  -c, --connections <N>      Concurrent connections (default: 32)\n  -t, --workers <N>          Evented Poll worker threads (default: 4)\n  -d, --duration <DUR>       Test duration, e.g. 500ms, 10s, 2m (default: 10s)\n  -n, --requests <N>         Fixed total request count (overrides default duration)\n  -m, --method <METHOD>      HTTP method (default: GET)\n  -H, --header <K: V>        Add custom HTTP header (repeatable)\n  -b, --body <DATA>          Inline request body string\n  -D, --body-file <PATH>     Read request body bytes from file\n      --warmup <DUR>         Warmup duration excluded from stats (default: 0s)\n      --timeout <DUR>        Per-request timeout (default: 5s)\n      --pipeline <K>         HTTP/1.1 pipelined requests per write (default: 1)\n  -q, --rate <RPS>           Open-loop constant request rate, e.g. 5000 or 10k\n      --latency-correction   Correct latency for Coordinated Omission (requires -q)\n      --unix-socket <PATH>   Connect via Unix domain socket instead of TCP\n      --no-keepalive         Send Connection: close on every request\n      --no-tui               Disable interactive live TUI (plain summary only)\n  -o, --output <FMT>         Output format: text, json, or csv (default: text)\n      --max-p99-ms <MS>      CI gate: fail (exit 2) if P99 latency exceeds MS\n      --min-rps <RPS>        CI gate: fail (exit 2) if throughput is below RPS\n      --max-error-rate <PCT> CI gate: fail (exit 2) if error % exceeds PCT\n      --baseline <FILE>      Compare against a previous bloodwrk JSON report\n      --max-rps-drop-pct <P> CI gate: fail (exit 2) if RPS drops > P% vs baseline\n      --max-p99-reg-pct <P>  CI gate: fail (exit 2) if P99 rises > P% vs baseline\n  -V, --version              Print version and exit\n  -h, --help                 Print this help message\n"
+    "bloodwrk ${VERSION} — Pure-Blood HTTP/1.1 & HTTP/2 load generator (AWS-LC TLS 1.3, zero unsafe)\n\nUSAGE:\n  bloodwrk [OPTIONS] <URL>\n\nOPTIONS:\n  -s, --scenario <FILE>      Load weighted multi-endpoint TOML scenario file\n  -c, --connections <N>      Concurrent connections (default: 32)\n  -t, --workers <N>          Evented Poll worker threads (default: 4)\n  -d, --duration <DUR>       Test duration, e.g. 500ms, 10s, 2m (default: 10s)\n  -n, --requests <N>         Fixed total request count (overrides default duration)\n  -m, --method <METHOD>      HTTP method (default: GET)\n  -H, --header <K: V>        Add custom HTTP header (repeatable)\n  -b, --body <DATA>          Inline request body string\n  -D, --body-file <PATH>     Read request body bytes from file\n      --http2, --h2          Use HTTP/2 (ALPN h2 over https://, h2c prior-knowledge over http://)\n      --max-streams <M>      Concurrent HTTP/2 streams per connection (1..256, default: 16)\n      --ca-cert <PATH>       Custom PEM CA bundle for verifying https:// targets\n      --warmup <DUR>         Warmup duration excluded from stats (default: 0s)\n      --timeout <DUR>        Per-request timeout (default: 5s)\n      --pipeline <K>         HTTP/1.1 pipelined requests per write (default: 1)\n  -q, --rate <RPS>           Open-loop constant request rate, e.g. 5000 or 10k\n      --latency-correction   Correct latency for Coordinated Omission (requires -q)\n      --unix-socket <PATH>   Connect via Unix domain socket instead of TCP\n      --no-keepalive         Send Connection: close on every request\n      --no-tui               Disable interactive live TUI (plain summary only)\n  -o, --output <FMT>         Output format: text, json, or csv (default: text)\n      --max-p99-ms <MS>      CI gate: fail (exit 2) if P99 latency exceeds MS\n      --min-rps <RPS>        CI gate: fail (exit 2) if throughput is below RPS\n      --max-error-rate <PCT> CI gate: fail (exit 2) if error % exceeds PCT\n      --baseline <FILE>      Compare against a previous bloodwrk JSON report\n      --max-rps-drop-pct <P> CI gate: fail (exit 2) if RPS drops > P% vs baseline\n      --max-p99-reg-pct <P>  CI gate: fail (exit 2) if P99 rises > P% vs baseline\n  -V, --version              Print version and exit\n  -h, --help                 Print this help message\n"
 }
 
 /// Parses `oha`/`wrk`-compatible CLI arguments into `CliOpts`.
@@ -69,6 +72,21 @@ pub fn parse_cli_args(args: Vec<str>) -> CliOpts fails { scenario.ConfigError } 
             o.keep_alive = false
             o.keep_alive_set = true
             i = i + 1u64
+        } else if a == "--http2" || a == "--h2" {
+            o.http2 = true
+            i = i + 1u64
+        } else if a == "--max-streams" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            let v: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match v {
+                .Some(x) if x >= 1u64 && x <= 256u64 => o.max_streams = x.to_u32()
+                _ => fail scenario.ConfigError { message: "invalid --max-streams (1..256): ${args[i + 1u64]}" }
+            }
+            i = i + 2u64
+        } else if a == "--ca-cert" {
+            if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
+            o.ca_cert = args[i + 1u64].clone()
+            i = i + 2u64
         } else if a == "-s" || a == "--scenario" {
             if i + 1u64 >= n { fail scenario.ConfigError { message: "missing value for $a" } }
             o.scenario_file = args[i + 1u64].clone()
@@ -271,6 +289,8 @@ pub fn main() -> u8 needs {
     std.sys.Unix,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
     std.sys.Signals,
     std.sys.Dns,
 } {
@@ -385,6 +405,10 @@ pub fn main() -> u8 needs {
         } else {
             "unix:${eff_unix} (${spec.target_path})"
         }
+        let h2_hdrs: Vec<(str, str)> = []
+        for hi in 0u64..opts.headers.len() {
+            h2_hdrs.push((opts.headers[hi].name.clone(), opts.headers[hi].value.clone()))
+        }
         let plan = loadgen.RunPlan {
             target: move dial_target,
             wire_req: move wire_req,
@@ -400,6 +424,17 @@ pub fn main() -> u8 needs {
             timeout_ms: eff_timeout,
             rate_rps: eff_rate,
             latency_correction: eff_lc,
+            is_tls: spec.is_tls,
+            tls_server_name: spec.host.clone(),
+            tls_ca_cert: opts.ca_cert.clone(),
+            http2: opts.http2,
+            max_streams: opts.max_streams,
+            h2_method: opts.method.clone(),
+            h2_scheme: if spec.is_tls { "https" } else { "http" },
+            h2_authority: spec.host_header.clone(),
+            h2_path: spec.target_path.clone(),
+            h2_headers: move h2_hdrs,
+            h2_body: move body_bytes,
         }
 
         let signals = std.sys.Signals.open([.Int, .Term])?
@@ -408,7 +443,7 @@ pub fn main() -> u8 needs {
         let live = loadgen.LiveCounters.new()
         let use_tui = !opts.no_tui && opts.output == .Text
 
-        let summary = provide { std.tasks.PoolTasks } {
+        let summary = provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
             if use_tui {
                 provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
                     execute_with_tui(plan, target_label, stop_flag, live, signals)

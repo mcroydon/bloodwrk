@@ -232,8 +232,12 @@ pub fn execute_with_tui(
     std.sys.Unix,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.TlsRoots,
     std.sys.Signals,
     std.tasks.Tasks,
+    tls.Tls,
     terminal.HostSys,
     terminal.TermWakeCtlSys,
     std.os.Libc,
@@ -330,8 +334,12 @@ pub fn execute_headless(
     std.sys.Unix,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.TlsRoots,
     std.sys.Signals,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     let finished = std.sync.Atomic.new(false)
     scope {

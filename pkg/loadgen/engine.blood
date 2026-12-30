@@ -8,7 +8,7 @@
 ///   per-request `--timeout`, duration (`-d`) or fixed-count (`-n`), and live atomic progress snapshots.
 namespace loadgen
 
-pub const VERSION: str = "0.3.2"
+pub const VERSION: str = "0.3.4"
 
 priv const INTEREST_NONE: u8 = 0u8
 priv const INTEREST_R: u8 = 1u8
@@ -56,6 +56,17 @@ pub struct RunPlan {
     pub timeout_ms: u64
     pub rate_rps: f64 = 0.0
     pub latency_correction: bool = false
+    pub is_tls: bool = false
+    pub tls_server_name: str = ""
+    pub tls_ca_cert: str = ""
+    pub http2: bool = false
+    pub max_streams: u32 = 16u32
+    pub h2_method: str = "GET"
+    pub h2_scheme: str = "http"
+    pub h2_authority: str = ""
+    pub h2_path: str = "/"
+    pub h2_headers: Vec<(str, str)> = []
+    pub h2_body: Vec<u8> = []
 }
 
 /// Lock-free atomic progress counters shared between workers and the live TUI / progress reporter.
@@ -1080,7 +1091,7 @@ pub fn execute_run(
     stop_flag: std.sync.Atomic<bool>,
     live: LiveCounters,
     finished_flag: std.sync.Atomic<bool>,
-) -> RunSummary needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> RunSummary needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } {
     defer { finished_flag.store(true, .Release) }
     let conns = if plan.connections == 0u32 { 1u32 } else { plan.connections }
     let raw_w = if plan.workers == 0u32 { 1u32 } else { plan.workers }
@@ -1141,24 +1152,38 @@ pub fn execute_run(
             let wc = base_c + (if wi < extra_c { 1u32 } else { 0u32 })
             let wq = base_q + (if wi.to_u64() < extra_q { 1u64 } else { 0u64 })
             let t = fork {
-                run_worker(
-                    wi,
-                    plan.target,
-                    compiled,
-                    schedule,
-                    plan.keep_alive,
-                    pipeline,
-                    wc,
-                    worker_rate,
-                    plan.latency_correction,
-                    record_start_ns,
-                    end_ns,
-                    timeout_ns,
-                    wq,
-                    use_quota,
-                    stop_flag,
-                    live,
-                )?
+                if plan.is_tls || plan.http2 {
+                    run_tls_h2_worker(
+                        plan,
+                        wc,
+                        record_start_ns,
+                        end_ns,
+                        timeout_ns,
+                        wq,
+                        use_quota,
+                        stop_flag,
+                        live,
+                    )?
+                } else {
+                    run_worker(
+                        wi,
+                        plan.target,
+                        compiled,
+                        schedule,
+                        plan.keep_alive,
+                        pipeline,
+                        wc,
+                        worker_rate,
+                        plan.latency_correction,
+                        record_start_ns,
+                        end_ns,
+                        timeout_ns,
+                        wq,
+                        use_quota,
+                        stop_flag,
+                        live,
+                    )?
+                }
             }
             tasks.push(move t)
         }
