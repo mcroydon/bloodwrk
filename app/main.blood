@@ -4,7 +4,7 @@
 /// reactor, HTTP/1.1 pipelining, Unix domain sockets, live `pkg/tui` dashboard, and JSON/CSV CI gates.
 namespace bloodwrk
 
-pub const VERSION: str = "0.3.4"
+pub const VERSION: str = "0.3.5"
 
 @derive(Eq, Show, Copy)
 pub enum OutputFormat {
@@ -292,7 +292,7 @@ pub fn main() -> u8 needs {
     std.sys.Random,
     std.sys.TlsRoots,
     std.sys.Signals,
-    std.sys.Dns,
+    std.sys.Dns, std.os.Libc
 } {
     try {
         let opts = parse_cli_args(std.os.args())?

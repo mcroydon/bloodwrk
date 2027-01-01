@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.5] — 2027-01-01
+
+Built and verified on **Blood `0.0.30`**.
+
+### Changed
+- **Blood toolchain `0.0.28` → `0.0.30`:** Functions that adopt raw socket descriptors via `std.os.from_raw` now declare `needs { std.os.Libc }` (required since Blood `0.0.29`), provided at the binary root; the TLS client passes the new `groups` argument to `tls.Tls.open_client` (`[]` = backend default). `pkg/loadgen` now declares `ffi` solely so its end-to-end tests can provide `std.os.Libc`; it adds no C sources. No behavior changes.
+
 ## [0.3.4] — 2026-12-30
 
 Built and verified on **Blood `0.0.28`**.

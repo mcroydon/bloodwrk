@@ -339,7 +339,7 @@ pub fn execute_headless(
     std.sys.TlsRoots,
     std.sys.Signals,
     std.tasks.Tasks,
-    tls.Tls,
+    tls.Tls, std.os.Libc
 } {
     let finished = std.sync.Atomic.new(false)
     scope {

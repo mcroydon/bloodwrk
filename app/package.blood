@@ -1,6 +1,6 @@
 Package {
     name: "bloodwrk"
-    version: "0.3.4"
+    version: "0.3.5"
     entry: "bloodwrk.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -9,7 +9,7 @@ Package {
         Dep { name: "stats" }
         Dep { name: "h1client" }
         Dep { name: "scenario" }
-        Dep { name: "loadgen", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "loadgen", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }

@@ -3,6 +3,7 @@ Package {
     version: "0.3.4"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "stats" }
         Dep { name: "h1client" }

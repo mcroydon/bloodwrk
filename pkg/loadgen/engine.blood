@@ -8,7 +8,7 @@
 ///   per-request `--timeout`, duration (`-d`) or fixed-count (`-n`), and live atomic progress snapshots.
 namespace loadgen
 
-pub const VERSION: str = "0.3.4"
+pub const VERSION: str = "0.3.5"
 
 priv const INTEREST_NONE: u8 = 0u8
 priv const INTEREST_R: u8 = 1u8
@@ -315,7 +315,7 @@ priv fn flush_delta(mut d: WorkerDelta, live: LiveCounters) {
     }
 }
 
-priv fn close_raw_fd(fd: i32) needs { std.sys.Net } {
+priv fn close_raw_fd(fd: i32) needs { std.sys.Net, std.os.Libc } {
     if fd >= 0i32 {
         std.sys.Net.close_quiet(std.os.from_raw(fd))
     }
@@ -361,7 +361,7 @@ priv fn sync_interest(
     if ok { want } else { cur }
 }
 
-priv fn close_slot(mut poll: std.sys.Poller, mut slot: ConnSlot, live: LiveCounters) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_slot(mut poll: std.sys.Poller, mut slot: ConnSlot, live: LiveCounters) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if slot.fd >= 0i32 {
         if slot.interest != INTEREST_NONE {
             std.sys.Poll.deregister(mut poll, slot.fd) ?? ()
@@ -436,7 +436,7 @@ priv fn start_next_request(
     recording: bool,
     mut quota_left: u64,
     use_quota: bool,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     if use_quota && quota_left == 0u64 {
         return false
     }
@@ -498,7 +498,7 @@ priv fn drive_send(
     mut delta: WorkerDelta,
     live: LiveCounters,
     recording: bool,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if slot.fd < 0i32 || slot.phase != .Sending {
         return
     }
@@ -569,7 +569,7 @@ priv fn dial_slot(
     recording: bool,
     mut quota_left: u64,
     use_quota: bool,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     if use_quota && quota_left == 0u64 {
         return
     }
@@ -666,7 +666,7 @@ priv fn process_rx_buffer(
     recording: bool,
     mut quota_left: u64,
     use_quota: bool,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     let is_head_req = reqs[slot.req_idx].is_head_req
     loop {
         if slot.fd < 0i32 || (slot.phase != .ReadingHead && slot.phase != .ReadingBody) {
@@ -846,7 +846,7 @@ priv fn run_worker(
     use_quota: bool,
     stop_flag: std.sync.Atomic<bool>,
     live: LiveCounters,
-) -> RunSummary needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+) -> RunSummary needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     let n_slots = worker_conns.to_u64()
     let slots: Vec<ConnSlot> = Vec.with_capacity(n_slots)
@@ -1091,7 +1091,7 @@ pub fn execute_run(
     stop_flag: std.sync.Atomic<bool>,
     live: LiveCounters,
     finished_flag: std.sync.Atomic<bool>,
-) -> RunSummary needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } {
+) -> RunSummary needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, std.os.Libc } {
     defer { finished_flag.store(true, .Release) }
     let conns = if plan.connections == 0u32 { 1u32 } else { plan.connections }
     let raw_w = if plan.workers == 0u32 { 1u32 } else { plan.workers }

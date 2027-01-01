@@ -1,6 +1,6 @@
 # bloodwrk
 
-A fast, pure-Blood **HTTP/1.1 & HTTP/2** load generator and benchmarking CLI (`Blood 0.0.28`, statically-linked **AWS-LC TLS 1.3**, zero `unsafe`, `0` lint findings) in the spirit of **`oha`** and **`wrk`**.
+A fast, pure-Blood **HTTP/1.1 & HTTP/2** load generator and benchmarking CLI (`Blood 0.0.30`, statically-linked **AWS-LC TLS 1.3**, zero `unsafe`, `0` lint findings) in the spirit of **`oha`** and **`wrk`**.
 
 ![bloodwrk live TUI and HDR report demo](docs/demo.svg)
 
